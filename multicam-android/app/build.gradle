@@ -5,12 +5,12 @@ plugins {
 
 android {
     namespace 'com.multicam.android'
-    compileSdk 34
+    compileSdk 36
 
     defaultConfig {
         applicationId 'com.multicam.android'
         minSdk 29
-        targetSdk 34
+        targetSdk 36
         versionCode 1
         versionName '0.1'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'

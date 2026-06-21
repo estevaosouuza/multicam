@@ -1,0 +1,19 @@
+# Android build outputs
+multicam-android/.gradle/
+multicam-android/app/build/
+multicam-android/local.properties
+
+# .NET build outputs
+multicam-server/bin/
+multicam-server/obj/
+multicam-server/*.db
+
+# IDE
+.idea/
+*.iml
+.vs/
+*.user
+
+# OS
+.DS_Store
+Thumbs.db
