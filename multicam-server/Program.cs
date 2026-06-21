@@ -171,6 +171,32 @@ _ = Task.Run(async () =>
                     Console.WriteLine($"  → request_preview sent (server port {device.PreviewPort})");
                     device.PreviewActive = true;
 
+                    // Abrir socket UDP para receber RTP de preview nesta porta
+                    try
+                    {
+                        var previewSocket = new UdpClient(device.PreviewPort);
+                        device.PreviewSocket = previewSocket;
+                        var capturedDevice = device;
+                        _ = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                while (capturedDevice.PreviewActive)
+                                {
+                                    var r = await previewSocket.ReceiveAsync();
+                                    capturedDevice.PacketsRecv++;
+                                    capturedDevice.LastSeen = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                                }
+                            }
+                            catch { }
+                        });
+                        Console.WriteLine($"  → preview ingress socket aberto na porta {device.PreviewPort}");
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"  ⚠ não foi possível abrir porta {device.PreviewPort}: {ex.Message}");
+                    }
+
                     // Auto clock-sync in background
                     _ = Task.Run(async () => await StartClockSync(device));
                 }
@@ -274,6 +300,9 @@ _ = Task.Run(async () =>
             {
                 if (devices.TryRemove(kv.Key, out var removed))
                 {
+                    removed.PreviewActive = false;
+                    removed.PreviewSocket?.Close();
+                    removed.PreviewSocket = null;
                     Console.WriteLine($"[timeout] {removed.Name} ({removed.Id}) removed — no heartbeat for 30s");
                     LogEvent(removed.Id, "disconnect", "timeout");
                     await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "device_removed", device_id = removed.Id }));
@@ -733,6 +762,7 @@ class DeviceInfo
     public List<double> Offsets { get; } = new();
     public int PreviewPort { get; set; }
     public bool PreviewActive { get; set; }
+    public UdpClient? PreviewSocket { get; set; }
     public string TallyState { get; set; } = "inactive";
     // telemetry
     public long PacketsSent { get; set; }
