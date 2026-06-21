@@ -17,13 +17,18 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -69,6 +74,8 @@ class MulticamService : LifecycleService() {
     @Volatile private var rtpSeqProgram: Int = 0
     @Volatile private var packetsSentPreview: Long = 0L
     @Volatile private var packetsSentProgram: Long = 0L
+
+    @Volatile private var activeCameraProvider: ProcessCameraProvider? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -262,13 +269,18 @@ class MulticamService : LifecycleService() {
             val surface = codec.createInputSurface()
             codec.start()
 
-            val cameraProvider = ProcessCameraProvider.getInstance(this@MulticamService).get()
+            // getCameraProvider usa ListenableFuture no executor principal — sem bloquear main thread
+            val cameraProvider = getCameraProvider()
+            activeCameraProvider = cameraProvider
             val previewUseCase = Preview.Builder().build()
             previewUseCase.setSurfaceProvider { req ->
                 req.provideSurface(surface, Runnable::run, androidx.core.util.Consumer { })
             }
-            cameraProvider.unbindAll()
-            cameraProvider.bindToLifecycle(this@MulticamService, CameraSelector.DEFAULT_BACK_CAMERA, previewUseCase)
+            // bindToLifecycle OBRIGATÓRIO na main thread
+            withContext(Dispatchers.Main) {
+                cameraProvider.unbindAll()
+                cameraProvider.bindToLifecycle(this@MulticamService, CameraSelector.DEFAULT_BACK_CAMERA, previewUseCase)
+            }
 
             val udpSocket = DatagramSocket()
             val serverAddr = InetAddress.getByName(serverIp)
@@ -292,9 +304,9 @@ class MulticamService : LifecycleService() {
                 }
             }
 
+            withContext(Dispatchers.Main) { cameraProvider.unbindAll() }
             codec.stop()
             codec.release()
-            cameraProvider.unbindAll()
             udpSocket.close()
             Log.i(TAG, "preview stream stopped")
         } catch (ex: Exception) {
@@ -326,13 +338,16 @@ class MulticamService : LifecycleService() {
             val surface = codec.createInputSurface()
             codec.start()
 
-            val cameraProvider = ProcessCameraProvider.getInstance(this@MulticamService).get()
+            val cameraProvider = getCameraProvider()
+            activeCameraProvider = cameraProvider
             val previewUseCase = Preview.Builder().build()
             previewUseCase.setSurfaceProvider { req ->
                 req.provideSurface(surface, Runnable::run, androidx.core.util.Consumer { })
             }
-            cameraProvider.unbindAll()
-            cameraProvider.bindToLifecycle(this@MulticamService, CameraSelector.DEFAULT_BACK_CAMERA, previewUseCase)
+            withContext(Dispatchers.Main) {
+                cameraProvider.unbindAll()
+                cameraProvider.bindToLifecycle(this@MulticamService, CameraSelector.DEFAULT_BACK_CAMERA, previewUseCase)
+            }
 
             val udpSocket = DatagramSocket()
             val serverAddr = InetAddress.getByName(serverIp)
@@ -356,9 +371,9 @@ class MulticamService : LifecycleService() {
                 }
             }
 
+            withContext(Dispatchers.Main) { cameraProvider.unbindAll() }
             codec.stop()
             codec.release()
-            cameraProvider.unbindAll()
             udpSocket.close()
             telemetrySocket.close()
             Log.i(TAG, "program stream stopped")
@@ -373,6 +388,17 @@ class MulticamService : LifecycleService() {
         programEncoderRunning = false
         Log.i(TAG, "stopProgramStream requested")
     }
+
+    // ─── Camera provider (converte ListenableFuture em suspend) ─────────────
+
+    private suspend fun getCameraProvider(): ProcessCameraProvider =
+        suspendCancellableCoroutine { cont ->
+            val future = ProcessCameraProvider.getInstance(this@MulticamService)
+            future.addListener({
+                try { cont.resume(future.get()) }
+                catch (ex: Exception) { cont.resumeWithException(ex) }
+            }, ContextCompat.getMainExecutor(this@MulticamService))
+        }
 
     // ─── RTP helpers ─────────────────────────────────────────────────────────
 
