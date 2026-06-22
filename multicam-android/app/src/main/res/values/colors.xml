@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_dark">#0D1B2A</color>
+    <color name="bg_surface">#0A1520</color>
+    <color name="bg_card">#0F2035</color>
+    <color name="text_primary">#E8E8E8</color>
+    <color name="text_secondary">#AAAAAA</color>
+    <color name="text_muted">#555555</color>
+    <color name="color_accent">#1976D2</color>
+    <color name="color_danger">#C62828</color>
+    <color name="color_program">#CC0000</color>
+    <color name="color_preview">#00AA44</color>
+    <color name="color_inactive">#444444</color>
+    <color name="color_divider">#111D2A</color>
+    <color name="color_streaming">#1976D2</color>
+</resources>

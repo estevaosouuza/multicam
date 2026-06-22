@@ -1,0 +1,808 @@
+using LibVLCSharp.Shared;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Net.Http;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+using VlcMediaPlayer = LibVLCSharp.Shared.MediaPlayer;
+
+namespace MultiCamDesktop;
+
+public partial class MainWindow : Window
+{
+    // ── Constants ────────────────────────────────────────────────────────────
+    private const string ServerUrl    = "http://localhost:8080";
+    private const string WsUrl        = "ws://localhost:8080/ws/control";
+    private const string ProgramUrl   = "udp://@127.0.0.1:7000";
+
+    // ── State ────────────────────────────────────────────────────────────────
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(4) };
+    private readonly Dictionary<string, DeviceModel> _devices = new();
+    private readonly DispatcherTimer _timerClock = new();
+    private CancellationTokenSource _wsCts = new();
+
+    private bool _isRec;
+    private bool _isLive;
+    private DateTime _sessionStart;
+    private string? _sessionId;
+    private Process? _serverProc;
+
+    // ── VLC ──────────────────────────────────────────────────────────────────
+    private static LibVLC? _libVLC;
+    private readonly VlcMediaPlayer[] _players = new VlcMediaPlayer[4];
+    private VlcMediaPlayer? _localCamPlayer;
+    private Window? _localCamWindow;
+    private readonly string?[] _tileDeviceId = new string?[4];
+    private readonly int[]     _tileRelayPort = new int[4];   // track active relay port per tile
+    private const int LivePreviewPort = 7001;  // browser /live-stream — kept separate from OBS port 7000
+
+    // ── PC Webcam program output ─────────────────────────────────────────────
+    private Process? _localCamProgramProc;
+    private bool     _localCamIsProgram;
+
+    // ── Models ───────────────────────────────────────────────────────────────
+    sealed class DeviceModel
+    {
+        public string Id            { get; set; } = "";
+        public string Name          { get; set; } = "";
+        public string Ip            { get; set; } = "";
+        public int    Battery       { get; set; }
+        public int    WifiRssi      { get; set; }
+        public string PreviewStatus { get; set; } = "";
+        public string PreviewError  { get; set; } = "";
+        public string TallyState    { get; set; } = "inactive";
+        public long   PacketsRecv   { get; set; }
+        public long   RttMs         { get; set; }
+        public int    PreviewPort   { get; set; }
+        public int    RelayPort     { get; set; }
+    }
+
+    // ── Init ─────────────────────────────────────────────────────────────────
+    public MainWindow()
+    {
+        InitializeComponent();
+        Loaded += OnLoaded;
+        Closed += OnClosed;
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        InitVlc();
+        EnsureServerRunning();
+        _ = Task.Run(EnumerateWebcams);
+
+        _timerClock.Interval = TimeSpan.FromSeconds(1);
+        _timerClock.Tick += TimerClock_Tick;
+        _timerClock.Start();
+
+        _ = ConnectWebSocketLoopAsync();
+    }
+
+    private void OnClosed(object? sender, EventArgs e)
+    {
+        _wsCts.Cancel();
+        _timerClock.Stop();
+        StopLocalCamProgram();
+        foreach (var p in _players) { try { p?.Stop(); p?.Dispose(); } catch { } }
+        try { _localCamPlayer?.Stop(); _localCamPlayer?.Dispose(); } catch { }
+        try { _libVLC?.Dispose(); } catch { }
+    }
+
+    private void InitVlc()
+    {
+        try
+        {
+            _libVLC = new LibVLC("--no-osd", "--no-video-title-show", "--quiet");
+            for (int i = 0; i < 4; i++)
+                _players[i] = new VlcMediaPlayer(_libVLC);
+
+            _localCamPlayer = new VlcMediaPlayer(_libVLC);
+
+            VlcView0.MediaPlayer = _players[0];
+            VlcView1.MediaPlayer = _players[1];
+            VlcView2.MediaPlayer = _players[2];
+            VlcView3.MediaPlayer = _players[3];
+            // Browser preview is handled server-side via /live-stream (FFmpeg) — no VLC port 7000 binding here
+        }
+        catch (Exception ex)
+        {
+            TbStatus.Text = $"VLC não iniciado: {ex.Message}";
+        }
+    }
+
+    private void EnumerateWebcams()
+    {
+        var devices = new List<string>();
+        try
+        {
+            var psi = new ProcessStartInfo("ffmpeg", "-list_devices true -f dshow -i dummy")
+            {
+                RedirectStandardError = true,
+                UseShellExecute  = false,
+                CreateNoWindow   = true
+            };
+            using var p = Process.Start(psi)!;
+            var output = p.StandardError.ReadToEnd();
+            p.WaitForExit(5000);
+
+            bool inVideo = false;
+            foreach (var line in output.Split('\n'))
+            {
+                if (line.Contains("DirectShow video devices"))  { inVideo = true;  continue; }
+                if (line.Contains("DirectShow audio devices"))  { inVideo = false; continue; }
+                if (!inVideo) continue;
+                // Line looks like: [dshow @ ...] "Device Name"
+                var m = System.Text.RegularExpressions.Regex.Match(line, "\"([^\"]+)\"");
+                if (m.Success && !m.Groups[1].Value.StartsWith("@"))
+                    devices.Add(m.Groups[1].Value);
+            }
+        }
+        catch { }
+
+        Dispatcher.Invoke(() =>
+        {
+            CbLocalCamIndex.Items.Clear();
+            if (devices.Count == 0)
+            {
+                CbLocalCamIndex.Items.Add(new ComboBoxItem { Content = "Nenhuma webcam detectada" });
+            }
+            else
+            {
+                foreach (var d in devices)
+                    CbLocalCamIndex.Items.Add(new ComboBoxItem { Content = d });
+            }
+            CbLocalCamIndex.SelectedIndex = 0;
+        });
+    }
+
+    // ── Server auto-launch ───────────────────────────────────────────────────
+    private void EnsureServerRunning()
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var res = await _http.GetAsync($"{ServerUrl}/api/health");
+                if (res.IsSuccessStatusCode) { Dispatcher.Invoke(() => SetServerOnline()); return; }
+            }
+            catch { }
+
+            var serverExe = FindServerExe();
+            if (serverExe == null)
+            {
+                Dispatcher.Invoke(() => TbStatus.Text = "Servidor não encontrado — inicie multicam-server manualmente.");
+                return;
+            }
+            try
+            {
+                _serverProc = Process.Start(new ProcessStartInfo
+                {
+                    FileName         = serverExe,
+                    WorkingDirectory = System.IO.Path.GetDirectoryName(serverExe),
+                    UseShellExecute  = true,
+                    CreateNoWindow   = false,
+                    WindowStyle      = ProcessWindowStyle.Minimized
+                });
+                Dispatcher.Invoke(() => TbStatus.Text = "Servidor iniciado — aguardando conexão...");
+            }
+            catch (Exception ex)
+            {
+                Dispatcher.Invoke(() => TbStatus.Text = $"Erro ao iniciar servidor: {ex.Message}");
+            }
+        });
+    }
+
+    private static string? FindServerExe()
+    {
+        var baseDir = AppContext.BaseDirectory;
+        var candidates = new[]
+        {
+            System.IO.Path.Combine(baseDir, @"..\..\..\..\multicam-server\bin\Release\net9.0\multicam-server.exe"),
+            System.IO.Path.Combine(baseDir, @"..\..\..\..\multicam-server\bin\Debug\net9.0\multicam-server.exe"),
+            System.IO.Path.Combine(baseDir, "multicam-server.exe"),
+        };
+        return candidates.Select(System.IO.Path.GetFullPath).FirstOrDefault(System.IO.File.Exists);
+    }
+
+    private void SetServerOnline()
+    {
+        EllServer.Fill      = new SolidColorBrush(Color.FromRgb(0x19, 0x76, 0xD2));
+        TbServerLabel.Text  = " Servidor online";
+    }
+
+    // ── WebSocket loop ───────────────────────────────────────────────────────
+    private async Task ConnectWebSocketLoopAsync()
+    {
+        while (!_wsCts.IsCancellationRequested)
+        {
+            try
+            {
+                using var ws = new ClientWebSocket();
+                await ws.ConnectAsync(new Uri(WsUrl), _wsCts.Token);
+                Dispatcher.Invoke(() =>
+                {
+                    SetServerOnline();
+                    TbStatus.Text = "Conectado · aguardando câmeras...";
+                });
+
+                var buffer = new byte[65536];
+                while (ws.State == WebSocketState.Open && !_wsCts.IsCancellationRequested)
+                {
+                    var result = await ws.ReceiveAsync(buffer, _wsCts.Token);
+                    if (result.MessageType == WebSocketMessageType.Close) break;
+                    HandleWsMessage(Encoding.UTF8.GetString(buffer, 0, result.Count));
+                }
+            }
+            catch (OperationCanceledException) { break; }
+            catch
+            {
+                Dispatcher.Invoke(() =>
+                {
+                    EllServer.Fill      = new SolidColorBrush(Color.FromRgb(0x44, 0x44, 0x44));
+                    TbServerLabel.Text  = " Offline";
+                    TbStatus.Text       = "Servidor offline — aguardando...";
+                });
+                await Task.Delay(3000, _wsCts.Token).ContinueWith(_ => { });
+            }
+        }
+    }
+
+    private void HandleWsMessage(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            var type = root.TryGetProperty("type", out var t) ? t.GetString() : null;
+
+            if (type == "devices_list")
+            {
+                if (!root.TryGetProperty("devices", out var arr)) return;
+                Dispatcher.Invoke(() => { _devices.Clear(); });
+                foreach (var d in arr.EnumerateArray())
+                    Dispatcher.Invoke(() => UpsertDevice(ParseDevice(d)));
+            }
+            else if (type == "device_update")
+            {
+                if (!root.TryGetProperty("device", out var d)) return;
+                Dispatcher.Invoke(() => UpsertDevice(ParseDevice(d)));
+            }
+            else if (type == "device_removed")
+            {
+                var id = root.TryGetProperty("device_id", out var dv) ? dv.GetString() : null;
+                if (id != null) Dispatcher.Invoke(() => RemoveDevice(id));
+            }
+        }
+        catch { }
+    }
+
+    private static DeviceModel ParseDevice(JsonElement d) => new()
+    {
+        Id            = d.TryGetProperty("Id",             out var i)  ? i.GetString()  ?? "" : "",
+        Name          = d.TryGetProperty("Name",           out var nm) ? nm.GetString() ?? "" : "",
+        Ip            = d.TryGetProperty("ip",             out var ip) ? ip.GetString() ?? "" : "",
+        Battery       = d.TryGetProperty("Battery",        out var b)  ? b.GetInt32()        : 0,
+        WifiRssi      = d.TryGetProperty("WifiRssi",       out var r)  ? r.GetInt32()        : 0,
+        PreviewStatus = d.TryGetProperty("preview_status", out var ps) ? ps.GetString() ?? "" : "",
+        PreviewError  = d.TryGetProperty("preview_error",  out var pe) ? pe.GetString() ?? "" : "",
+        TallyState    = d.TryGetProperty("TallyState",     out var ts) ? ts.GetString() ?? "inactive" : "inactive",
+        PacketsRecv   = d.TryGetProperty("packets_recv",   out var pk) ? pk.GetInt64()       : 0,
+        RttMs         = d.TryGetProperty("RttMs",          out var rt) ? rt.GetInt64()       : 0,
+        PreviewPort   = d.TryGetProperty("PreviewPort",    out var pp) ? pp.GetInt32()       : 0,
+        RelayPort     = d.TryGetProperty("RelayPort",      out var rp) ? rp.GetInt32()       : 0,
+    };
+
+    // ── Device management ────────────────────────────────────────────────────
+    private void UpsertDevice(DeviceModel dev)
+    {
+        _devices[dev.Id] = dev;
+        RefreshTiles();
+        RefreshSidebar();
+    }
+
+    private void RemoveDevice(string id)
+    {
+        for (int i = 0; i < 4; i++)
+            if (_tileDeviceId[i] == id) StopTileVideo(i);
+        _devices.Remove(id);
+        RefreshTiles();
+        RefreshSidebar();
+    }
+
+    // ── Tile management ──────────────────────────────────────────────────────
+    private void RefreshTiles()
+    {
+        var list = _devices.Values.ToList();
+        for (int i = 0; i < 4; i++)
+            UpdateTile(i, i < list.Count ? list[i] : null);
+
+        TbDevCount.Text = $"{_devices.Count} câmera{(_devices.Count != 1 ? "s" : "")}";
+
+        // Update program cam label
+        var pgmDev = _devices.Values.FirstOrDefault(d => d.TallyState == "program");
+        TbProgramCam.Text = pgmDev != null
+            ? $"● No ar: {pgmDev.Name}"
+            : "Nenhuma câmera selecionada — clique no visor para selecionar";
+        TbProgramCam.Foreground = pgmDev != null
+            ? new SolidColorBrush(Color.FromRgb(0xFF, 0x66, 0x66))
+            : new SolidColorBrush(Color.FromRgb(0x44, 0x44, 0x44));
+    }
+
+    private void UpdateTile(int idx, DeviceModel? dev)
+    {
+        var (border, empty, vlcView, name, detail, tallyDot, pkts, pgmBadge) = idx switch
+        {
+            0 => (Tile0Border, Tile0Empty, VlcView0, Tile0Name, Tile0Detail, Tile0Tally, Tile0Pkts, Tile0PgmBadge),
+            1 => (Tile1Border, Tile1Empty, VlcView1, Tile1Name, Tile1Detail, Tile1Tally, Tile1Pkts, Tile1PgmBadge),
+            2 => (Tile2Border, Tile2Empty, VlcView2, Tile2Name, Tile2Detail, Tile2Tally, Tile2Pkts, Tile2PgmBadge),
+            _ => (Tile3Border, Tile3Empty, VlcView3, Tile3Name, Tile3Detail, Tile3Tally, Tile3Pkts, Tile3PgmBadge),
+        };
+
+        if (dev == null)
+        {
+            _tileDeviceId[idx] = null;
+            border.BorderBrush   = new SolidColorBrush(Color.FromRgb(0x1A, 0x2A, 0x3A));
+            StopTileVideo(idx);
+            name.Text            = $"CAM {idx + 1}";
+            detail.Text          = "Aguardando...";
+            tallyDot.Fill        = new SolidColorBrush(Color.FromRgb(0x22, 0x22, 0x22));
+            pkts.Text            = "";
+            pgmBadge.Visibility  = Visibility.Collapsed;
+            return;
+        }
+
+        _tileDeviceId[idx] = dev.Id;
+
+        // Start/stop VLC based on streaming state; restart if relay port changed after server restart
+        var isStreaming = dev.PreviewStatus is "streaming" or "camera_streaming";
+        if (isStreaming && dev.RelayPort > 0 && _libVLC != null)
+        {
+            if (!_players[idx].IsPlaying || _tileRelayPort[idx] != dev.RelayPort)
+            {
+                StopTileVideo(idx);
+                StartTileVideo(idx, dev.RelayPort);
+            }
+        }
+        else if (!isStreaming && _players[idx].IsPlaying && _tileDeviceId[idx] == dev.Id)
+        {
+            StopTileVideo(idx);
+        }
+
+        name.Text   = dev.Name;
+        detail.Text = $"{dev.Ip}  ·  {dev.Battery}%  ·  {dev.WifiRssi}dBm  ·  {StatusLabel(dev)}";
+        pkts.Text   = $"RTT {dev.RttMs}ms";
+
+        var (tallyColor, borderColor, isCut) = dev.TallyState switch
+        {
+            "program" => (Color.FromRgb(0xCC, 0x00, 0x00), Color.FromRgb(0xAA, 0x00, 0x00), true),
+            "preview" => (Color.FromRgb(0x00, 0xAA, 0x44), Color.FromRgb(0x00, 0x88, 0x33), false),
+            _         => (Color.FromRgb(0x33, 0x33, 0x33), Color.FromRgb(0x1A, 0x2A, 0x3A), false),
+        };
+        tallyDot.Fill        = new SolidColorBrush(tallyColor);
+        border.BorderBrush   = new SolidColorBrush(borderColor);
+        pgmBadge.Visibility  = isCut ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private static string StatusLabel(DeviceModel dev) => dev.PreviewStatus switch
+    {
+        "streaming"        => $"streaming · {dev.PacketsRecv:N0} pkts",
+        "camera_streaming" => "câmera ativa",
+        "starting"         => "iniciando...",
+        "stopped"          => "parado",
+        "" or "idle"       => "aguardando",
+        _ when dev.PreviewStatus.StartsWith("error") => $"erro: {dev.PreviewError}",
+        _                  => dev.PreviewStatus
+    };
+
+    private void StartTileVideo(int idx, int relayPort)
+    {
+        if (_libVLC == null) return;
+        try
+        {
+            // VLC precisa de SDP para saber que o stream é H.264/RTP (PT=96).
+            // udp:// sem SDP não decodifica corretamente.
+            var sdp =
+                "v=0\r\n" +
+                "o=- 0 0 IN IP4 127.0.0.1\r\n" +
+                "s=MultiCam\r\n" +
+                "c=IN IP4 127.0.0.1\r\n" +
+                "t=0 0\r\n" +
+                $"m=video {relayPort} RTP/AVP 96\r\n" +
+                "a=rtpmap:96 H264/90000\r\n" +
+                "a=fmtp:96 packetization-mode=1\r\n";
+            var sdpPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"multicam_tile{idx}.sdp");
+            System.IO.File.WriteAllText(sdpPath, sdp);
+
+            var player = _players[idx];
+            var media  = new Media(_libVLC, sdpPath, FromType.FromPath);
+            media.AddOption(":network-caching=500");
+            media.AddOption(":live-caching=500");
+            media.AddOption(":clock-jitter=100");
+            media.AddOption(":clock-synchro=0");
+            player.Media = media;
+            player.Play();
+            _tileRelayPort[idx] = relayPort;
+
+            var (_, empty, vlcView, _, _, _, _, _) = GetTileControls(idx);
+            vlcView.Visibility = Visibility.Visible;
+            empty.Visibility   = Visibility.Collapsed;
+        }
+        catch { }
+    }
+
+    private void StopTileVideo(int idx)
+    {
+        try { _players[idx]?.Stop(); } catch { }
+        _tileRelayPort[idx] = 0;
+        var (_, empty, vlcView, _, _, _, _, _) = GetTileControls(idx);
+        vlcView.Visibility = Visibility.Collapsed;
+        empty.Visibility   = Visibility.Visible;
+    }
+
+    private (Border, StackPanel, LibVLCSharp.WPF.VideoView, TextBlock, TextBlock, Ellipse, TextBlock, Border) GetTileControls(int idx) => idx switch
+    {
+        0 => (Tile0Border, Tile0Empty, VlcView0, Tile0Name, Tile0Detail, Tile0Tally, Tile0Pkts, Tile0PgmBadge),
+        1 => (Tile1Border, Tile1Empty, VlcView1, Tile1Name, Tile1Detail, Tile1Tally, Tile1Pkts, Tile1PgmBadge),
+        2 => (Tile2Border, Tile2Empty, VlcView2, Tile2Name, Tile2Detail, Tile2Tally, Tile2Pkts, Tile2PgmBadge),
+        _ => (Tile3Border, Tile3Empty, VlcView3, Tile3Name, Tile3Detail, Tile3Tally, Tile3Pkts, Tile3PgmBadge),
+    };
+
+    // ── Tile click = CUT ─────────────────────────────────────────────────────
+    // Clicking a tile puts that camera on air (tally program) and takes others off
+    private void Tile0_Click(object sender, System.Windows.Input.MouseButtonEventArgs e) => CutToTile(0);
+    private void Tile1_Click(object sender, System.Windows.Input.MouseButtonEventArgs e) => CutToTile(1);
+    private void Tile2_Click(object sender, System.Windows.Input.MouseButtonEventArgs e) => CutToTile(2);
+    private void Tile3_Click(object sender, System.Windows.Input.MouseButtonEventArgs e) => CutToTile(3);
+
+    private void CutToTile(int idx)
+    {
+        var devId = _tileDeviceId[idx];
+        if (devId == null)
+        {
+            TbStatus.Text = "Nenhuma câmera nesta posição.";
+            return;
+        }
+        var dev = _devices.GetValueOrDefault(devId);
+        if (dev == null) return;
+
+        // If webcam was on air, take it off before switching to an Android camera
+        if (_localCamIsProgram)
+        {
+            StopLocalCamProgram();
+            BtnLocalCamProgram.Content    = "📡  Colocar ao vivo (OBS)";
+            BtnLocalCamProgram.Background = new SolidColorBrush(Color.FromRgb(0x0F, 0x20, 0x35));
+            BtnLocalCamProgram.Foreground = new SolidColorBrush(Color.FromRgb(0xCC, 0xCC, 0xCC));
+        }
+
+        // Send program to this device, inactive to all others
+        _ = Task.Run(async () =>
+        {
+            foreach (var d in _devices.Values)
+            {
+                var state = d.Id == devId ? "program" : "inactive";
+                try
+                {
+                    await _http.PostAsync($"{ServerUrl}/api/tally",
+                        new StringContent(
+                            $"{{\"state\":\"{state}\",\"device_id\":\"{d.Id}\"}}",
+                            Encoding.UTF8, "application/json"));
+                }
+                catch { }
+            }
+        });
+
+        TbStatus.Text = $"CUT → {dev.Name}";
+    }
+
+    // ── Sidebar ──────────────────────────────────────────────────────────────
+    private void RefreshSidebar()
+    {
+        DeviceList.Children.Clear();
+
+        if (_devices.Count == 0)
+        {
+            DeviceList.Children.Add(MakeText("Nenhuma câmera conectada.", 11, "#444444"));
+            return;
+        }
+
+        foreach (var dev in _devices.Values)
+        {
+            var card = new Border
+            {
+                Background      = new SolidColorBrush(Color.FromRgb(0x0F, 0x20, 0x35)),
+                BorderBrush     = new SolidColorBrush(Color.FromRgb(0x11, 0x1D, 0x2A)),
+                BorderThickness = new Thickness(1),
+                CornerRadius    = new CornerRadius(4),
+                Padding         = new Thickness(10, 8, 10, 8),
+                Margin          = new Thickness(0, 0, 0, 6),
+            };
+
+            var (dotColor, stateLabel) = dev.TallyState switch
+            {
+                "program" => (Color.FromRgb(0xCC, 0, 0),    "● NO AR"),
+                "preview" => (Color.FromRgb(0, 0xAA, 0x44), "● PREVIEW"),
+                _         => (Color.FromRgb(0x44, 0x44, 0x44), "○ inativo"),
+            };
+
+            var sp = new StackPanel();
+            var header = new Grid();
+            header.Children.Add(MakeText(dev.Name, 12, "#E8E8E8", bold: true));
+            header.Children.Add(new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment   = VerticalAlignment.Center,
+                Children =
+                {
+                    new Ellipse { Width = 8, Height = 8, Fill = new SolidColorBrush(dotColor), Margin = new Thickness(0,0,4,0) },
+                    MakeText(stateLabel, 9, ColorToHex(dotColor)),
+                }
+            });
+            sp.Children.Add(header);
+            sp.Children.Add(MakeText($"{dev.Ip}  ·  {dev.Battery}%  ·  {dev.WifiRssi}dBm", 10, "#555"));
+            sp.Children.Add(MakeText(StatusLabel(dev), 10, dev.PreviewStatus == "streaming" ? "#2266CC" : "#555"));
+
+            card.Child = sp;
+            DeviceList.Children.Add(card);
+        }
+    }
+
+    private static string ColorToHex(Color c) => $"#{c.R:X2}{c.G:X2}{c.B:X2}";
+
+    // ── OBS sidebar buttons ──────────────────────────────────────────────────
+    private void BtnCopyObsUrl_Click(object sender, RoutedEventArgs e)
+    {
+        Clipboard.SetText(ProgramUrl);
+        TbStatus.Text = "Link copiado! Cole no OBS: Fontes → + → Media Source → Input.";
+    }
+
+    private void BtnDownloadSdp_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo($"{ServerUrl}/api/program/sdp") { UseShellExecute = true });
+            TbStatus.Text = "Abrindo arquivo .SDP para o OBS...";
+        }
+        catch (Exception ex)
+        {
+            TbStatus.Text = $"Erro ao baixar SDP: {ex.Message}";
+        }
+    }
+
+    // ── PC Webcam → OBS program stream ───────────────────────────────────────
+    private void BtnLocalCamProgram_Click(object sender, RoutedEventArgs e)
+    {
+        if (_localCamIsProgram)
+        {
+            StopLocalCamProgram();
+            BtnLocalCamProgram.Content    = "📡  Colocar ao vivo (OBS)";
+            BtnLocalCamProgram.Background = new SolidColorBrush(Color.FromRgb(0x0F, 0x20, 0x35));
+            BtnLocalCamProgram.Foreground = new SolidColorBrush(Color.FromRgb(0xCC, 0xCC, 0xCC));
+            TbProgramCam.Text             = "Nenhuma câmera selecionada — clique no visor para selecionar";
+            TbProgramCam.Foreground       = new SolidColorBrush(Color.FromRgb(0x44, 0x44, 0x44));
+            TbStatus.Text                 = "Webcam removida do ar.";
+            return;
+        }
+
+        var camName = (CbLocalCamIndex.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "";
+        if (string.IsNullOrEmpty(camName) || camName.Contains("Nenhuma") || camName.Contains("Detectando"))
+        {
+            TbStatus.Text = "Selecione uma webcam na lista.";
+            return;
+        }
+
+        // Take all Android cameras off air
+        _ = Task.Run(async () =>
+        {
+            foreach (var d in _devices.Values)
+                try { await _http.PostAsync($"{ServerUrl}/api/tally",
+                    new StringContent($"{{\"state\":\"inactive\",\"device_id\":\"{d.Id}\"}}",
+                        Encoding.UTF8, "application/json")); }
+                catch { }
+        });
+
+        // FFmpeg: dshow → H264 → RTP to port 7000 (OBS) AND port 7001 (browser /live-stream)
+        // Encode once via tee muxer to avoid double encoding
+        try
+        {
+            var ffArgs = $"-y -rtbufsize 100M -f dshow -i video=\"{camName}\" " +
+                         $"-c:v libx264 -preset ultrafast -tune zerolatency " +
+                         $"-b:v 2000k -maxrate 2000k -bufsize 4000k -g 30 -pix_fmt yuv420p -an " +
+                         $"-f tee \"[f=rtp]rtp://127.0.0.1:7000|[f=rtp]rtp://127.0.0.1:{LivePreviewPort}\"";
+            var psi = new ProcessStartInfo("ffmpeg", ffArgs)
+            {
+                UseShellExecute      = false,
+                CreateNoWindow       = true,
+                RedirectStandardError = true
+            };
+
+            _localCamProgramProc = Process.Start(psi);
+            _localCamIsProgram   = true;
+
+            BtnLocalCamProgram.Content    = "⏹  Retirar do ar (Webcam)";
+            BtnLocalCamProgram.Background = new SolidColorBrush(Color.FromRgb(0xAA, 0x00, 0x00));
+            BtnLocalCamProgram.Foreground = new SolidColorBrush(Colors.White);
+            TbProgramCam.Text             = $"● No ar: {camName} (PC)";
+            TbProgramCam.Foreground       = new SolidColorBrush(Color.FromRgb(0xFF, 0x66, 0x66));
+            TbStatus.Text                 = $"Webcam ao vivo → OBS porta 7000 | /live porta {LivePreviewPort}";
+        }
+        catch (Exception ex)
+        {
+            TbStatus.Text = $"Erro ao iniciar webcam: {ex.Message}";
+        }
+    }
+
+    private void StopLocalCamProgram()
+    {
+        _localCamIsProgram = false;
+        try { _localCamProgramProc?.Kill(true); } catch { }
+        _localCamProgramProc = null;
+    }
+
+    // ── PC Camera → separate preview window ──────────────────────────────────
+    private void BtnLocalCamStart_Click(object sender, RoutedEventArgs e)
+    {
+        if (_localCamWindow != null && _localCamWindow.IsLoaded)
+        {
+            _localCamWindow.Activate();
+            return;
+        }
+
+        if (_libVLC == null) return;
+        try
+        {
+            // VideoView criado sem MediaPlayer — associamos só depois do HWND existir
+            var videoView = new LibVLCSharp.WPF.VideoView { Background = Brushes.Black };
+
+            _localCamWindow = new Window
+            {
+                Title                 = "Câmera do PC — MultiCam Studio",
+                Width                 = 640,
+                Height                = 420,
+                Background            = Brushes.Black,
+                Content               = videoView,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Owner                 = this,
+            };
+            _localCamWindow.Closed += (_, _) =>
+            {
+                try { _localCamPlayer?.Stop(); } catch { }
+                _localCamWindow = null;
+                TbStatus.Text = "Câmera do PC fechada.";
+            };
+
+            // Loaded: HWND existe, agora é seguro associar player e iniciar
+            _localCamWindow.Loaded += (_, _) =>
+            {
+                try
+                {
+                    var media = new Media(_libVLC, "dshow://", FromType.FromLocation);
+                    media.AddOption(":live-caching=200");
+                    media.AddOption(":dshow-fps=30");
+                    media.AddOption(":dshow-size=1280x720");
+
+                    _localCamPlayer!.Media = media;
+                    videoView.MediaPlayer = _localCamPlayer;  // associa ao HWND existente
+                    _localCamPlayer.Play();
+                }
+                catch (Exception ex2)
+                {
+                    Dispatcher.Invoke(() => TbStatus.Text = $"Erro ao iniciar câmera: {ex2.Message}");
+                }
+            };
+
+            _localCamWindow.Show();
+            TbStatus.Text = "Câmera do PC abrindo...";
+        }
+        catch (Exception ex)
+        {
+            TbStatus.Text = $"Erro ao abrir câmera do PC: {ex.Message}";
+        }
+    }
+
+    // ── Helpers ──────────────────────────────────────────────────────────────
+    private static TextBlock MakeText(string text, double size, string hex, bool bold = false) => new()
+    {
+        Text         = text,
+        FontSize     = size,
+        Foreground   = (SolidColorBrush)new BrushConverter().ConvertFromString(hex)!,
+        FontWeight   = bold ? FontWeights.Bold : FontWeights.Normal,
+        Margin       = new Thickness(0, 0, 0, 2),
+        TextWrapping = TextWrapping.NoWrap,
+        TextTrimming = TextTrimming.CharacterEllipsis,
+    };
+
+    // ── Clock ─────────────────────────────────────────────────────────────────
+    private void TimerClock_Tick(object? sender, EventArgs e)
+    {
+        TbTimer.Text = DateTime.Now.ToString("HH:mm:ss");
+        if (_sessionId != null && _isRec)
+            TbSessionTimer.Text = (DateTime.Now - _sessionStart).ToString(@"hh\:mm\:ss");
+    }
+
+    // ── Toolbar buttons ───────────────────────────────────────────────────────
+    private void BtnRec_Click(object sender, RoutedEventArgs e)
+    {
+        _isRec = !_isRec;
+        BtnRec.Background = _isRec
+            ? new SolidColorBrush(Color.FromRgb(0xCC, 0, 0))
+            : new SolidColorBrush(Color.FromRgb(0x0F, 0x20, 0x35));
+        BtnRec.Foreground = _isRec
+            ? new SolidColorBrush(Colors.White)
+            : new SolidColorBrush(Color.FromRgb(0xCC, 0xCC, 0xCC));
+        BtnRec.Content = _isRec ? "⏹  Parar gravação" : "⏺  Gravar";
+        if (_isRec) { _sessionStart = DateTime.Now; TbSessionTimer.Text = "00:00:00"; }
+        else          TbSessionTimer.Text = "—";
+    }
+
+    private void BtnLive_Click(object sender, RoutedEventArgs e)
+    {
+        _isLive = !_isLive;
+        BtnLive.Background = _isLive
+            ? new SolidColorBrush(Color.FromRgb(0xC6, 0x28, 0x28))
+            : new SolidColorBrush(Color.FromRgb(0x0F, 0x20, 0x35));
+        BtnLive.Content  = _isLive ? "◉  AO VIVO" : "◉  Transmitir";
+        BtnLive.Foreground = _isLive
+            ? new SolidColorBrush(Colors.White)
+            : new SolidColorBrush(Color.FromRgb(0xCC, 0xCC, 0xCC));
+    }
+
+    private void BtnCut_Click(object sender, RoutedEventArgs e)
+        => TbStatus.Text = "Clique sobre uma câmera no visor para cortar para ela.";
+
+    private void BtnAuto_Click(object sender, RoutedEventArgs e)
+        => TbStatus.Text = "Alternância automática: disponível na próxima versão.";
+
+    // ── Tally global ──────────────────────────────────────────────────────────
+    private Task SendTallyAsync(string state, string? deviceId = null) =>
+        _http.PostAsync($"{ServerUrl}/api/tally",
+            new StringContent(
+                deviceId != null
+                    ? $"{{\"state\":\"{state}\",\"device_id\":\"{deviceId}\"}}"
+                    : $"{{\"state\":\"{state}\"}}",
+                Encoding.UTF8, "application/json"))
+        .ContinueWith(_ => { });
+
+    private async void BtnTallyProgram_Click(object sender, RoutedEventArgs e)
+    {
+        await SendTallyAsync("program");
+        TbStatus.Text = "Todas as câmeras marcadas como NO AR.";
+    }
+
+    private async void BtnTallyPreview_Click(object sender, RoutedEventArgs e)
+    {
+        await SendTallyAsync("preview");
+        TbStatus.Text = "Todas as câmeras em modo Preview.";
+    }
+
+    private async void BtnTallyInactive_Click(object sender, RoutedEventArgs e)
+    {
+        await SendTallyAsync("inactive");
+        TbStatus.Text = "Tally desativado em todas as câmeras.";
+    }
+
+    // ── Session ───────────────────────────────────────────────────────────────
+    private async void BtnSession_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var res = await _http.PostAsync($"{ServerUrl}/api/sessions",
+                new StringContent("{}", Encoding.UTF8, "application/json"));
+            if (res.IsSuccessStatusCode)
+            {
+                using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+                _sessionId = doc.RootElement.TryGetProperty("session_id", out var sid) ? sid.GetString() : null;
+                TbSessionId.Text = $"ID: {_sessionId}";
+                TbStatus.Text    = $"Nova sessão criada: {_sessionId}";
+            }
+        }
+        catch (Exception ex) { TbStatus.Text = $"Erro ao criar sessão: {ex.Message}"; }
+    }
+}

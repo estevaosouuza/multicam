@@ -7,6 +7,8 @@ multicam-android/local.properties
 multicam-server/bin/
 multicam-server/obj/
 multicam-server/*.db
+multicam-desktop/bin/
+multicam-desktop/obj/
 
 # IDE
 .idea/

@@ -1,0 +1,453 @@
+<Window x:Class="MultiCamDesktop.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vlc="clr-namespace:LibVLCSharp.WPF;assembly=LibVLCSharp.WPF"
+        Title="MultiCam Studio"
+        Width="1200" Height="760"
+        MinWidth="900" MinHeight="560"
+        Background="#0D1B2A"
+        WindowStartupLocation="CenterScreen"
+        FontFamily="Segoe UI">
+
+    <Window.Resources>
+        <!-- Button genérico da barra de ferramentas -->
+        <Style x:Key="ToolBtn" TargetType="Button">
+            <Setter Property="Background"      Value="#0F2035"/>
+            <Setter Property="Foreground"      Value="#CCCCCC"/>
+            <Setter Property="BorderBrush"     Value="#1A2A3A"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding"         Value="14,0"/>
+            <Setter Property="Height"          Value="32"/>
+            <Setter Property="FontSize"        Value="12"/>
+            <Setter Property="Cursor"          Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="4" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Background" Value="#1A3050"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter Property="Background" Value="#0D2040"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Título de seção no sidebar -->
+        <Style x:Key="SectionTitle" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#2A5080"/>
+            <Setter Property="FontSize"   Value="9"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="Margin"     Value="0,0,0,6"/>
+        </Style>
+
+        <!-- Texto mudo no sidebar -->
+        <Style x:Key="MutedText" TargetType="TextBlock">
+            <Setter Property="Foreground"  Value="#666"/>
+            <Setter Property="FontSize"    Value="10"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Margin"      Value="0,2,0,0"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="48"/>  <!-- Barra de ferramentas -->
+            <RowDefinition Height="*"/>   <!-- Conteúdo principal -->
+            <RowDefinition Height="26"/>  <!-- Barra de status -->
+        </Grid.RowDefinitions>
+
+        <!-- ══ BARRA DE FERRAMENTAS ════════════════════════════════════════════ -->
+        <Border Grid.Row="0" Background="#0A1520" BorderBrush="#111D2A" BorderThickness="0,0,0,1">
+            <Grid Margin="16,0">
+                <!-- Esquerda: Logo -->
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Width="20" Height="20" Fill="#1976D2" Margin="0,0,8,0"/>
+                    <TextBlock Text="MultiCam Studio" Foreground="#E8E8E8"
+                               FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                </StackPanel>
+
+                <!-- Centro: controles de transmissão -->
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <Button x:Name="BtnRec"  Content="⏺  Gravar" Style="{StaticResource ToolBtn}" Margin="2,0" Click="BtnRec_Click"
+                            ToolTip="Iniciar/parar gravação local"/>
+                    <Button x:Name="BtnLive" Content="◉  Transmitir" Style="{StaticResource ToolBtn}" Margin="2,0" Click="BtnLive_Click"
+                            ToolTip="Ativar saída ao vivo para o OBS"/>
+                    <Rectangle Width="1" Fill="#1A2A3A" Margin="8,4"/>
+                    <Button x:Name="BtnCut"  Content="✂ Cortar"  Style="{StaticResource ToolBtn}" Margin="2,0" Click="BtnCut_Click"
+                            ToolTip="Corte imediato para a câmera selecionada"/>
+                    <Button x:Name="BtnAuto" Content="⇄ Auto"    Style="{StaticResource ToolBtn}" Margin="2,0" Click="BtnAuto_Click"
+                            ToolTip="Alternar câmeras automaticamente"/>
+                </StackPanel>
+
+                <!-- Direita: relógio + status do servidor -->
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <TextBlock x:Name="TbTimer" Text="00:00:00" Foreground="#444"
+                               FontFamily="Consolas" FontSize="14" VerticalAlignment="Center" Margin="0,0,14,0"/>
+                    <Ellipse x:Name="EllServer" Width="10" Height="10" Fill="#333"
+                             VerticalAlignment="Center" ToolTip="Status: servidor"/>
+                    <TextBlock x:Name="TbServerLabel" Text=" Offline" Foreground="#555"
+                               FontSize="10" VerticalAlignment="Center"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ══ CONTEÚDO PRINCIPAL ═══════════════════════════════════════════════ -->
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="1"/>
+                <ColumnDefinition Width="280"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- ── Grade 2×2 de câmeras ── -->
+            <Grid Grid.Column="0" Margin="6">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- Câmera 1 (Tile 0) -->
+                <Border x:Name="Tile0Border" Grid.Row="0" Grid.Column="0"
+                        Background="#050C14" BorderBrush="#1A2A3A" BorderThickness="2"
+                        CornerRadius="5" Margin="3" ClipToBounds="True">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="40"/>
+                        </Grid.RowDefinitions>
+                        <Grid Grid.Row="0">
+                            <StackPanel x:Name="Tile0Empty" VerticalAlignment="Center"
+                                        HorizontalAlignment="Center" Opacity="0.2">
+                                <TextBlock Text="📷" FontSize="36" HorizontalAlignment="Center"/>
+                                <TextBlock Text="Aguardando câmera..." Foreground="#666"
+                                           FontSize="11" HorizontalAlignment="Center" Margin="0,8,0,0"/>
+                            </StackPanel>
+                            <vlc:VideoView x:Name="VlcView0" Visibility="Collapsed" Background="Black"/>
+                            <!-- Label "PROGRAMA" quando ativa -->
+                            <Border x:Name="Tile0PgmBadge" Background="#CC0000" Padding="6,2"
+                                    HorizontalAlignment="Left" VerticalAlignment="Top"
+                                    Margin="6" CornerRadius="3" Visibility="Collapsed">
+                                <TextBlock Text="● PROGRAMA" Foreground="White" FontSize="10" FontWeight="Bold"/>
+                            </Border>
+                        </Grid>
+                        <Border Grid.Row="1" Background="#07121E" BorderBrush="#0D1B2A" BorderThickness="0,1,0,0" Padding="10,0"
+                                Cursor="Hand" MouseLeftButtonDown="Tile0_Click"
+                                ToolTip="Clique para colocar esta câmera no ar (CUT)">
+                            <Grid VerticalAlignment="Center">
+                                <StackPanel>
+                                    <TextBlock x:Name="Tile0Name" Text="CAM 1"
+                                               Foreground="#BBBBBB" FontSize="11" FontWeight="SemiBold"/>
+                                    <TextBlock x:Name="Tile0Detail" Text="Aguardando..."
+                                               Foreground="#555" FontSize="10"/>
+                                </StackPanel>
+                                <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal">
+                                    <Ellipse x:Name="Tile0Tally" Width="9" Height="9" Fill="#222" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="Tile0Pkts" Text="" Foreground="#444" FontSize="9" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </Grid>
+                </Border>
+
+                <!-- Câmera 2 (Tile 1) -->
+                <Border x:Name="Tile1Border" Grid.Row="0" Grid.Column="1"
+                        Background="#050C14" BorderBrush="#1A2A3A" BorderThickness="2"
+                        CornerRadius="5" Margin="3" ClipToBounds="True">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="40"/>
+                        </Grid.RowDefinitions>
+                        <Grid Grid.Row="0">
+                            <StackPanel x:Name="Tile1Empty" VerticalAlignment="Center"
+                                        HorizontalAlignment="Center" Opacity="0.2">
+                                <TextBlock Text="📷" FontSize="36" HorizontalAlignment="Center"/>
+                                <TextBlock Text="Aguardando câmera..." Foreground="#666"
+                                           FontSize="11" HorizontalAlignment="Center" Margin="0,8,0,0"/>
+                            </StackPanel>
+                            <vlc:VideoView x:Name="VlcView1" Visibility="Collapsed" Background="Black"/>
+                            <Border x:Name="Tile1PgmBadge" Background="#CC0000" Padding="6,2"
+                                    HorizontalAlignment="Left" VerticalAlignment="Top"
+                                    Margin="6" CornerRadius="3" Visibility="Collapsed">
+                                <TextBlock Text="● PROGRAMA" Foreground="White" FontSize="10" FontWeight="Bold"/>
+                            </Border>
+                        </Grid>
+                        <Border Grid.Row="1" Background="#07121E" BorderBrush="#0D1B2A" BorderThickness="0,1,0,0" Padding="10,0"
+                                Cursor="Hand" MouseLeftButtonDown="Tile1_Click"
+                                ToolTip="Clique para colocar esta câmera no ar (CUT)">
+                            <Grid VerticalAlignment="Center">
+                                <StackPanel>
+                                    <TextBlock x:Name="Tile1Name" Text="CAM 2"
+                                               Foreground="#BBBBBB" FontSize="11" FontWeight="SemiBold"/>
+                                    <TextBlock x:Name="Tile1Detail" Text="Aguardando..."
+                                               Foreground="#555" FontSize="10"/>
+                                </StackPanel>
+                                <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal">
+                                    <Ellipse x:Name="Tile1Tally" Width="9" Height="9" Fill="#222" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="Tile1Pkts" Text="" Foreground="#444" FontSize="9" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </Grid>
+                </Border>
+
+                <!-- Câmera 3 (Tile 2) -->
+                <Border x:Name="Tile2Border" Grid.Row="1" Grid.Column="0"
+                        Background="#050C14" BorderBrush="#1A2A3A" BorderThickness="2"
+                        CornerRadius="5" Margin="3" ClipToBounds="True">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="40"/>
+                        </Grid.RowDefinitions>
+                        <Grid Grid.Row="0">
+                            <StackPanel x:Name="Tile2Empty" VerticalAlignment="Center"
+                                        HorizontalAlignment="Center" Opacity="0.2">
+                                <TextBlock Text="📷" FontSize="36" HorizontalAlignment="Center"/>
+                                <TextBlock Text="Aguardando câmera..." Foreground="#666"
+                                           FontSize="11" HorizontalAlignment="Center" Margin="0,8,0,0"/>
+                            </StackPanel>
+                            <vlc:VideoView x:Name="VlcView2" Visibility="Collapsed" Background="Black"/>
+                            <Border x:Name="Tile2PgmBadge" Background="#CC0000" Padding="6,2"
+                                    HorizontalAlignment="Left" VerticalAlignment="Top"
+                                    Margin="6" CornerRadius="3" Visibility="Collapsed">
+                                <TextBlock Text="● PROGRAMA" Foreground="White" FontSize="10" FontWeight="Bold"/>
+                            </Border>
+                        </Grid>
+                        <Border Grid.Row="1" Background="#07121E" BorderBrush="#0D1B2A" BorderThickness="0,1,0,0" Padding="10,0"
+                                Cursor="Hand" MouseLeftButtonDown="Tile2_Click"
+                                ToolTip="Clique para colocar esta câmera no ar (CUT)">
+                            <Grid VerticalAlignment="Center">
+                                <StackPanel>
+                                    <TextBlock x:Name="Tile2Name" Text="CAM 3"
+                                               Foreground="#BBBBBB" FontSize="11" FontWeight="SemiBold"/>
+                                    <TextBlock x:Name="Tile2Detail" Text="Aguardando..."
+                                               Foreground="#555" FontSize="10"/>
+                                </StackPanel>
+                                <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal">
+                                    <Ellipse x:Name="Tile2Tally" Width="9" Height="9" Fill="#222" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="Tile2Pkts" Text="" Foreground="#444" FontSize="9" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </Grid>
+                </Border>
+
+                <!-- Câmera 4 (Tile 3) -->
+                <Border x:Name="Tile3Border" Grid.Row="1" Grid.Column="1"
+                        Background="#050C14" BorderBrush="#1A2A3A" BorderThickness="2"
+                        CornerRadius="5" Margin="3" ClipToBounds="True">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="40"/>
+                        </Grid.RowDefinitions>
+                        <Grid Grid.Row="0">
+                            <StackPanel x:Name="Tile3Empty" VerticalAlignment="Center"
+                                        HorizontalAlignment="Center" Opacity="0.2">
+                                <TextBlock Text="📷" FontSize="36" HorizontalAlignment="Center"/>
+                                <TextBlock Text="Aguardando câmera..." Foreground="#666"
+                                           FontSize="11" HorizontalAlignment="Center" Margin="0,8,0,0"/>
+                            </StackPanel>
+                            <vlc:VideoView x:Name="VlcView3" Visibility="Collapsed" Background="Black"/>
+                            <Border x:Name="Tile3PgmBadge" Background="#CC0000" Padding="6,2"
+                                    HorizontalAlignment="Left" VerticalAlignment="Top"
+                                    Margin="6" CornerRadius="3" Visibility="Collapsed">
+                                <TextBlock Text="● PROGRAMA" Foreground="White" FontSize="10" FontWeight="Bold"/>
+                            </Border>
+                        </Grid>
+                        <Border Grid.Row="1" Background="#07121E" BorderBrush="#0D1B2A" BorderThickness="0,1,0,0" Padding="10,0"
+                                Cursor="Hand" MouseLeftButtonDown="Tile3_Click"
+                                ToolTip="Clique para colocar esta câmera no ar (CUT)">
+                            <Grid VerticalAlignment="Center">
+                                <StackPanel>
+                                    <TextBlock x:Name="Tile3Name" Text="CAM 4"
+                                               Foreground="#BBBBBB" FontSize="11" FontWeight="SemiBold"/>
+                                    <TextBlock x:Name="Tile3Detail" Text="Aguardando..."
+                                               Foreground="#555" FontSize="10"/>
+                                </StackPanel>
+                                <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal">
+                                    <Ellipse x:Name="Tile3Tally" Width="9" Height="9" Fill="#222" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="Tile3Pkts" Text="" Foreground="#444" FontSize="9" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <!-- Divisor vertical -->
+            <Rectangle Grid.Column="1" Fill="#0D1B2A"/>
+
+            <!-- ── Painel lateral ── -->
+            <Grid Grid.Column="2" Background="#060E17">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="14,14,14,14">
+                    <StackPanel>
+
+                        <!-- ─── SAÍDA PARA O OBS ────────────────────────────── -->
+                        <TextBlock Text="SAÍDA PARA O OBS" Style="{StaticResource SectionTitle}"/>
+                        <Border Background="#0A1A08" BorderBrush="#1A4020" BorderThickness="1"
+                                CornerRadius="6" Padding="12,10" Margin="0,0,0,4">
+                            <StackPanel>
+                                <TextBlock Text="◉  Link do Programa" Foreground="#44AA55"
+                                           FontSize="11" FontWeight="Bold" Margin="0,0,0,4"/>
+                                <TextBlock x:Name="TbProgramUrl"
+                                           Text="udp://@127.0.0.1:7000"
+                                           Foreground="#88CC88" FontFamily="Consolas" FontSize="11"
+                                           Margin="0,0,0,8" TextWrapping="Wrap"/>
+                                <Button x:Name="BtnCopyObsUrl"
+                                        Content="📋  Copiar link para o OBS"
+                                        Height="34" FontSize="12" FontWeight="SemiBold"
+                                        Background="#1A4020" Foreground="#88EE88"
+                                        BorderBrush="#2A6030" BorderThickness="1"
+                                        Cursor="Hand" Click="BtnCopyObsUrl_Click"
+                                        Margin="0,0,0,6">
+                                    <Button.Template>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border Background="{TemplateBinding Background}"
+                                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                                    CornerRadius="5">
+                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter Property="Background" Value="#2A6030"/>
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Button.Template>
+                                </Button>
+                                <Button x:Name="BtnDownloadSdp"
+                                        Content="💾  Baixar arquivo .SDP para OBS"
+                                        Height="26" FontSize="10"
+                                        Background="#0A1520" Foreground="#446688"
+                                        BorderBrush="#1A2A3A" BorderThickness="1"
+                                        Cursor="Hand" Click="BtnDownloadSdp_Click">
+                                    <Button.Template>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border Background="{TemplateBinding Background}"
+                                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                                    CornerRadius="4">
+                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                        </ControlTemplate>
+                                    </Button.Template>
+                                </Button>
+                                <TextBlock Style="{StaticResource MutedText}"
+                                           Text="No OBS: Fontes → + → Media Source → Input → cole o link acima"/>
+                            </StackPanel>
+                        </Border>
+                        <TextBlock x:Name="TbProgramCam" Text="Nenhuma câmera selecionada"
+                                   Foreground="#444" FontSize="10" Margin="0,0,0,12"/>
+
+                        <!-- Divisor -->
+                        <Rectangle Height="1" Fill="#0D1B2A" Margin="0,0,0,12"/>
+
+                        <!-- ─── CÂMERAS CONECTADAS ───────────────────────────── -->
+                        <TextBlock Text="CÂMERAS CONECTADAS" Style="{StaticResource SectionTitle}"/>
+                        <StackPanel x:Name="DeviceList" Margin="0,0,0,4"/>
+                        <TextBlock Style="{StaticResource MutedText}" Margin="0,0,0,12"
+                                   Text="Clique na câmera no visor para colocar no ar (CUT)"/>
+
+                        <!-- Divisor -->
+                        <Rectangle Height="1" Fill="#0D1B2A" Margin="0,0,0,12"/>
+
+                        <!-- ─── CÂMERA DO PC / WEBCAM ───────────────────────── -->
+                        <TextBlock Text="WEBCAM / CÂMERA DO PC" Style="{StaticResource SectionTitle}"/>
+                        <Border Background="#0F2035" BorderBrush="#1A2A3A" BorderThickness="1"
+                                CornerRadius="4" Padding="10,8" Margin="0,0,0,4">
+                            <StackPanel>
+                                <ComboBox x:Name="CbLocalCamIndex" Height="26" FontSize="10"
+                                          Background="#080F18" Foreground="#AAAAAA"
+                                          BorderBrush="#1A2A3A" Margin="0,0,0,6">
+                                    <ComboBoxItem Content="Detectando webcams..." IsSelected="True"/>
+                                </ComboBox>
+                                <Button x:Name="BtnLocalCamProgram"
+                                        Content="📡  Colocar ao vivo (OBS)"
+                                        Style="{StaticResource ToolBtn}" Height="30" FontSize="10"
+                                        HorizontalAlignment="Stretch" Margin="0,0,0,4"
+                                        Click="BtnLocalCamProgram_Click"
+                                        ToolTip="Coloca esta webcam no ar — alterna para ela no link do OBS"/>
+                                <Button x:Name="BtnLocalCamStart" Content="🎥  Abrir monitor de preview"
+                                        Style="{StaticResource ToolBtn}" Height="26" FontSize="10"
+                                        HorizontalAlignment="Stretch" Click="BtnLocalCamStart_Click"
+                                        ToolTip="Abre janela de preview local (sem ir para o OBS)"/>
+                            </StackPanel>
+                        </Border>
+                        <TextBlock Style="{StaticResource MutedText}" Margin="0,0,0,12"
+                                   Text="'Ao vivo' inclui a webcam no link do OBS e no /live — mesma porta 7000 das câmeras Android."/>
+
+                        <!-- Divisor -->
+                        <Rectangle Height="1" Fill="#0D1B2A" Margin="0,0,0,12"/>
+
+                        <!-- ─── CONTROLES ─────────────────────────────────────── -->
+                        <TextBlock Text="CONTROLES" Style="{StaticResource SectionTitle}"/>
+
+                        <Button Content="🔴  Colocar todos ao vivo (Program)"
+                                Style="{StaticResource ToolBtn}"
+                                HorizontalAlignment="Stretch" Margin="0,0,0,4" Height="30"
+                                Background="#330000" BorderBrush="#661111" Foreground="#FF6666"
+                                Click="BtnTallyProgram_Click"
+                                ToolTip="Envia tally PROGRAM para todos os celulares (luz vermelha)"/>
+
+                        <Button Content="🟢  Todos em modo preview"
+                                Style="{StaticResource ToolBtn}"
+                                HorizontalAlignment="Stretch" Margin="0,0,0,4" Height="30"
+                                Background="#003300" BorderBrush="#116611" Foreground="#66EE88"
+                                Click="BtnTallyPreview_Click"
+                                ToolTip="Envia tally PREVIEW para todos (luz verde)"/>
+
+                        <Button Content="⚫  Desativar tally em todos"
+                                Style="{StaticResource ToolBtn}"
+                                HorizontalAlignment="Stretch" Margin="0,0,0,12" Height="30"
+                                Click="BtnTallyInactive_Click"
+                                ToolTip="Apaga o tally em todos os celulares"/>
+
+                        <Button Content="+ Nova sessão de gravação"
+                                Style="{StaticResource ToolBtn}"
+                                HorizontalAlignment="Stretch" Margin="0,0,0,4" Height="28"
+                                Click="BtnSession_Click"/>
+
+                        <!-- Divisor -->
+                        <Rectangle Height="1" Fill="#0D1B2A" Margin="0,12,0,12"/>
+
+                        <!-- ─── SESSÃO ─────────────────────────────────────────── -->
+                        <TextBlock Text="SESSÃO ATUAL" Style="{StaticResource SectionTitle}"/>
+                        <TextBlock x:Name="TbSessionId" Text="Nenhuma sessão ativa"
+                                   Foreground="#555" FontSize="10" Margin="0,0,0,2"/>
+                        <TextBlock x:Name="TbSessionTimer" Text="—"
+                                   Foreground="#777" FontFamily="Consolas" FontSize="13"/>
+
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
+        </Grid>
+
+        <!-- ══ BARRA DE STATUS ═══════════════════════════════════════════════════ -->
+        <Border Grid.Row="2" Background="#040C14" BorderBrush="#0D1B2A" BorderThickness="0,1,0,0">
+            <Grid Margin="14,0">
+                <TextBlock x:Name="TbStatus" Text="Conectando ao servidor..."
+                           Foreground="#444" FontSize="11" VerticalAlignment="Center"/>
+                <TextBlock x:Name="TbDevCount" Text="0 câmeras"
+                           Foreground="#444" FontSize="11"
+                           HorizontalAlignment="Right" VerticalAlignment="Center"/>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

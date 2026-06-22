@@ -8,8 +8,10 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Hosting;
 using System.Diagnostics;
 
-const int DiscoveryPort = 54321;
-const int PreviewBasePort = 5100;
+const int DiscoveryPort    = 54321;
+const int PreviewBasePort  = 5100;
+const int ProgramPort      = 7000;  // porta única que o OBS assiste — muda conforme o CUT
+const int LivePreviewPort  = 7001;  // browser /live-stream — separado do OBS para evitar conflito de socket
 
 var udp = new UdpClient(DiscoveryPort) { EnableBroadcast = true };
 var devices = new ConcurrentDictionary<string, DeviceInfo>();
@@ -94,7 +96,13 @@ async Task BroadcastToWsClients(string json)
 async Task SendUdp(IPEndPoint ep, object payload)
 {
     var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));
-    try { await udp.SendAsync(bytes, bytes.Length, ep); }
+    try
+    {
+        // Use ephemeral source port (NOT the discovery socket on port 54321).
+        // Some devices (MIUI/Redmi) block UDP where src == dst port (54321→54321).
+        using var sock = new UdpClient();
+        await sock.SendAsync(bytes, bytes.Length, ep);
+    }
     catch (Exception ex) { Console.WriteLine($"UDP send error: {ex.Message}"); }
 }
 
@@ -116,8 +124,9 @@ object DeviceSnapshot(DeviceInfo d) => new
     ip = d.EndPoint?.Address.ToString() ?? "",
     d.Battery, d.Temperature, d.WifiRssi,
     d.Offset, d.LastSeen,
-    d.TallyState, d.PreviewPort, d.PreviewActive,
-    packets_recv = d.PacketsRecv, packets_lost = d.PacketsLost, jitter_ms = Math.Round(d.JitterMs, 2)
+    d.TallyState, d.PreviewPort, d.RelayPort, d.PreviewActive,
+    packets_recv = d.PacketsRecv, packets_lost = d.PacketsLost, jitter_ms = Math.Round(d.JitterMs, 2),
+    preview_status = d.PreviewStatus, preview_error = d.PreviewError
 };
 
 Console.WriteLine("multicam-server — UDP discovery + clock-sync + WebSocket + REST");
@@ -153,8 +162,11 @@ _ = Task.Run(async () =>
                 device.Temperature = temp;
                 device.WifiRssi = rssi;
                 device.LastSeen = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                if (root.TryGetProperty("preview_status", out var ps)) device.PreviewStatus = ps.GetString() ?? "";
+                if (root.TryGetProperty("preview_error", out var pe)) device.PreviewError = pe.GetString() ?? "";
 
-                Console.WriteLine($"[announce] {name} ({id}) @ {remoteEP.Address} battery={battery}% rssi={rssi}dBm{(isNew ? " [NEW]" : "")}");
+                var previewInfo = device.PreviewStatus.Length > 0 ? $" preview={device.PreviewStatus}" : "";
+                Console.WriteLine($"[announce] {name} ({id}) @ {remoteEP.Address} battery={battery}% rssi={rssi}dBm{previewInfo}{(isNew ? " [NEW]" : "")}");
 
                 if (isNew)
                 {
@@ -168,10 +180,11 @@ _ = Task.Run(async () =>
                         fps = 15,
                         bitrate = 300000
                     });
+                    device.LastPreviewRequestTs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     Console.WriteLine($"  → request_preview sent (server port {device.PreviewPort})");
                     device.PreviewActive = true;
 
-                    // Abrir socket UDP para receber RTP de preview nesta porta
+                    // Abrir socket UDP para receber RTP de preview nesta porta e fazer relay local
                     try
                     {
                         var previewSocket = new UdpClient(device.PreviewPort);
@@ -179,6 +192,9 @@ _ = Task.Run(async () =>
                         var capturedDevice = device;
                         _ = Task.Run(async () =>
                         {
+                            var relayEP   = new IPEndPoint(IPAddress.Loopback, capturedDevice.RelayPort);
+                            var programEP = new IPEndPoint(IPAddress.Loopback, ProgramPort);
+                            var relaySocket = new UdpClient();
                             try
                             {
                                 while (capturedDevice.PreviewActive)
@@ -186,11 +202,23 @@ _ = Task.Run(async () =>
                                     var r = await previewSocket.ReceiveAsync();
                                     capturedDevice.PacketsRecv++;
                                     capturedDevice.LastSeen = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                                    // Relay individual (para preview no dashboard)
+                                    try { await relaySocket.SendAsync(r.Buffer, r.Buffer.Length, relayEP); }
+                                    catch { }
+                                    // Relay de programa: OBS (7000) e browser preview (7001) — portas separadas
+                                    if (capturedDevice.TallyState == "program")
+                                    {
+                                        try { await relaySocket.SendAsync(r.Buffer, r.Buffer.Length, programEP); }
+                                        catch { }
+                                        try { await relaySocket.SendAsync(r.Buffer, r.Buffer.Length, new IPEndPoint(IPAddress.Loopback, LivePreviewPort)); }
+                                        catch { }
+                                    }
                                 }
                             }
                             catch { }
+                            finally { relaySocket.Close(); }
                         });
-                        Console.WriteLine($"  → preview ingress socket aberto na porta {device.PreviewPort}");
+                        Console.WriteLine($"  → preview ingress porta {device.PreviewPort} → relay:{device.RelayPort} · programa:{ProgramPort}");
                     }
                     catch (Exception ex)
                     {
@@ -199,6 +227,27 @@ _ = Task.Run(async () =>
 
                     // Auto clock-sync in background
                     _ = Task.Run(async () => await StartClockSync(device));
+                }
+                else
+                {
+                    // Retry request_preview if device is known but preview never reached "streaming"
+                    // — handles the case where the first unicast was lost (common on some routers)
+                    var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    var idle = device.PreviewStatus is "" or "idle" or "stopped" or "error";
+                    var retryDue = (now - device.LastPreviewRequestTs) > 8_000;
+                    if (idle && retryDue && device.PreviewActive)
+                    {
+                        device.LastPreviewRequestTs = now;
+                        await SendUdp(remoteEP, new
+                        {
+                            type = "request_preview",
+                            port = device.PreviewPort,
+                            resolution = "360p",
+                            fps = 15,
+                            bitrate = 300000
+                        });
+                        Console.WriteLine($"  → request_preview RETRY → {device.Name} (status was '{device.PreviewStatus}')");
+                    }
                 }
 
                 // Notify WebSocket clients
@@ -271,6 +320,16 @@ _ = Task.Run(async () =>
                     if (root.TryGetProperty("battery", out var b)) dev.Battery = b.GetInt32();
                     if (root.TryGetProperty("temperature", out var t)) dev.Temperature = t.GetDouble();
                     if (root.TryGetProperty("wifi_rssi", out var r)) dev.WifiRssi = r.GetInt32();
+                    if (root.TryGetProperty("preview_status", out var ps))
+                    {
+                        var newStatus = ps.GetString() ?? "";
+                        if (newStatus != dev.PreviewStatus)
+                        {
+                            dev.PreviewStatus = newStatus;
+                            Console.WriteLine($"  [preview] {dev.Name} → {newStatus}" + (root.TryGetProperty("preview_error", out var pe2) ? $" ({pe2.GetString()})" : ""));
+                        }
+                    }
+                    if (root.TryGetProperty("preview_error", out var pe)) dev.PreviewError = pe.GetString() ?? "";
                     dev.LastSeen = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "device_update", device = DeviceSnapshot(dev) }));
                 }
@@ -498,6 +557,207 @@ app.MapGet("/api/recordings/{id}/download", (string id) =>
 
 app.MapGet("/api/health", () => Results.Ok(new { status = "ok", devices = devices.Count, sessions = sessions.Count }));
 
+// ── Stream MJPEG para o navegador via FFmpeg (porta 7001, separada do OBS) ──
+app.MapGet("/live-stream", async (HttpContext ctx) =>
+{
+    const string Boundary = "multicam";
+    ctx.Response.ContentType = $"multipart/x-mixed-replace; boundary={Boundary}";
+
+    var sdpPath = Path.Combine(Path.GetTempPath(), "multicam_live_preview.sdp");
+    File.WriteAllText(sdpPath,
+        "v=0\r\n" +
+        "o=- 0 0 IN IP4 127.0.0.1\r\n" +
+        "s=LivePreview\r\n" +
+        "c=IN IP4 127.0.0.1\r\n" +
+        "t=0 0\r\n" +
+        $"m=video {LivePreviewPort} RTP/AVP 96\r\n" +
+        "a=rtpmap:96 H264/90000\r\n" +
+        "a=fmtp:96 packetization-mode=1\r\n");
+
+    using var proc = new Process
+    {
+        StartInfo = new ProcessStartInfo("ffmpeg",
+            $"-y -fflags +discardcorrupt+nobuffer -flags low_delay " +
+            $"-protocol_whitelist file,udp,rtp " +
+            $"-analyzeduration 0 -probesize 32 " +
+            $"-i \"{sdpPath}\" " +
+            $"-vf fps=8,scale=640:360 -c:v mjpeg -q:v 8 -an -f image2pipe -")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError  = true,
+            UseShellExecute  = false,
+            CreateNoWindow   = true
+        }
+    };
+
+    try { proc.Start(); }
+    catch { ctx.Response.StatusCode = 503; return; }
+
+    Console.WriteLine($"[live-stream] client {ctx.Connection.RemoteIpAddress} — FFmpeg started");
+
+    var partHeader = System.Text.Encoding.ASCII.GetBytes($"--{Boundary}\r\nContent-Type: image/jpeg\r\n\r\n");
+    var partFooter = System.Text.Encoding.ASCII.GetBytes("\r\n");
+    var readBuf    = new byte[1 << 16];
+    var carry      = new MemoryStream();
+
+    try
+    {
+        var stream = proc.StandardOutput.BaseStream;
+        while (!ctx.RequestAborted.IsCancellationRequested)
+        {
+            int n = await stream.ReadAsync(readBuf, ctx.RequestAborted);
+            if (n == 0) break;
+            carry.Write(readBuf, 0, n);
+
+            var data     = carry.ToArray();
+            int consumed = 0;
+            int pos      = 0;
+
+            while (pos < data.Length - 1)
+            {
+                if (!(data[pos] == 0xFF && data[pos + 1] == 0xD8)) { pos++; continue; }
+                int jStart = pos;
+                int jEnd   = -1;
+                for (int k = jStart + 2; k < data.Length - 1; k++)
+                    if (data[k] == 0xFF && data[k + 1] == 0xD9) { jEnd = k + 1; break; }
+                if (jEnd < 0) break;
+
+                await ctx.Response.Body.WriteAsync(partHeader,                        ctx.RequestAborted);
+                await ctx.Response.Body.WriteAsync(data.AsMemory(jStart, jEnd - jStart + 1), ctx.RequestAborted);
+                await ctx.Response.Body.WriteAsync(partFooter,                        ctx.RequestAborted);
+                await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+
+                consumed = jEnd + 1;
+                pos      = consumed;
+            }
+
+            carry = new MemoryStream();
+            if (consumed < data.Length) carry.Write(data, consumed, data.Length - consumed);
+        }
+    }
+    catch (OperationCanceledException) { }
+    catch (Exception ex) { Console.WriteLine($"[live-stream] {ex.Message}"); }
+    finally
+    {
+        try { proc.Kill(true); } catch { }
+        Console.WriteLine("[live-stream] client disconnected, FFmpeg stopped");
+    }
+});
+
+// ── Preview ao vivo no navegador ──
+app.MapGet("/live", (HttpContext ctx) =>
+{
+    var host = ctx.Request.Host.Host;
+    var pgmDevice = devices.Values.FirstOrDefault(d => d.TallyState == "program");
+    var pgmName = pgmDevice != null ? pgmDevice.Name + " no ar" : "Nenhuma câmera selecionada";
+    var mjpegUrl = "/live-stream";
+
+    var html = string.Join("\n", new[]
+    {
+        "<!DOCTYPE html><html lang=\"pt-BR\"><head>",
+        "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
+        "<title>MultiCam - Preview ao Vivo</title>",
+        "<style>",
+        "*{margin:0;padding:0;box-sizing:border-box}",
+        "body{background:#0D1B2A;color:#E8E8E8;font-family:Segoe UI,sans-serif;display:flex;flex-direction:column;height:100vh}",
+        "header{background:#0A1520;padding:10px 20px;border-bottom:1px solid #1A2A3A;display:flex;align-items:center;gap:12px}",
+        "h1{font-size:15px;font-weight:600}",
+        "#pgm{color:#FF6666;font-size:11px;margin-left:auto}",
+        "#status{font-size:11px;color:#555}",
+        ".frame{flex:1;display:flex;align-items:center;justify-content:center;background:#050C14}",
+        "img#stream{max-width:100%;max-height:calc(100vh - 48px);object-fit:contain}",
+        "#ph{text-align:center;opacity:.3}",
+        "#ph p{margin-top:12px;font-size:13px}",
+        "</style></head><body>",
+        "<header>",
+        "  <span style=\"width:18px;height:18px;border-radius:50%;background:#1976D2;display:inline-block\"></span>",
+        "  <h1>MultiCam Studio - Preview</h1>",
+        $"  <span id=\"pgm\">{pgmName}</span>",
+        "  <span id=\"status\">Conectando...</span>",
+        "</header>",
+        "<div class=\"frame\">",
+        $"  <img id=\"stream\" src=\"{mjpegUrl}\" alt=\"\" style=\"display:none\">",
+        "  <div id=\"ph\">",
+        "    <svg width=\"80\" height=\"80\" viewBox=\"0 0 24 24\" fill=\"#444\"><path d=\"M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z\"/></svg>",
+        "    <p>Aguardando camera ao vivo...</p>",
+        "    <p style=\"font-size:11px;margin-top:6px;color:#555\">Selecione uma camera no MultiCam Studio</p>",
+        "  </div>",
+        "</div>",
+        "<script>",
+        "var img = document.getElementById('stream');",
+        "var st = document.getElementById('status');",
+        "var ph = document.getElementById('ph');",
+        "img.onload = function(){ st.textContent='Ao vivo'; ph.style.display='none'; img.style.display='block'; };",
+        $"img.onerror = function(){{ setTimeout(function(){{ img.src='{mjpegUrl}?t='+Date.now(); }}, 2000); }};",
+        "setInterval(function(){",
+        "  fetch('/api/devices').then(function(r){ return r.json(); }).then(function(devs){",
+        "    var pgm = devs.find(function(d){ return d.TallyState==='program'; });",
+        "    document.getElementById('pgm').textContent = pgm ? pgm.Name+' no ar' : 'Nenhuma camêra selecionada';",
+        "  }).catch(function(){});",
+        "}, 3000);",
+        "</script>",
+        "</body></html>"
+    });
+    return Results.Content(html, "text/html; charset=utf-8");
+});
+
+// ── Preview relay info + SDP para OBS ──
+app.MapGet("/api/preview/{id}/sdp", (string id) =>
+{
+    if (!devices.TryGetValue(id, out var dev))
+        return Results.NotFound(new { error = "device not found" });
+    var sdp = string.Join("\r\n", new[]
+    {
+        "v=0",
+        "o=- 0 0 IN IP4 127.0.0.1",
+        $"s=MultiCam {dev.Name}",
+        "c=IN IP4 127.0.0.1",
+        "t=0 0",
+        $"m=video {dev.RelayPort} RTP/AVP 96",
+        "a=rtpmap:96 H264/90000",
+        "a=fmtp:96 packetization-mode=1",
+        ""
+    });
+    return Results.File(Encoding.UTF8.GetBytes(sdp), "application/sdp", $"cam_{dev.Name.Replace(" ", "_")}.sdp");
+});
+
+app.MapGet("/api/preview/{id}/obsurl", (string id) =>
+{
+    if (!devices.TryGetValue(id, out var dev))
+        return Results.NotFound(new { error = "device not found" });
+    return Results.Ok(new
+    {
+        device_id = dev.Id,
+        name = dev.Name,
+        udp_url = $"udp://@127.0.0.1:{dev.RelayPort}",
+        relay_port = dev.RelayPort,
+        preview_port = dev.PreviewPort,
+        status = dev.PreviewStatus
+    });
+});
+
+// ── Saída de programa (único link para o OBS) ──
+app.MapGet("/api/program/obsurl", () => Results.Ok(new
+{
+    url  = $"udp://@127.0.0.1:{ProgramPort}",
+    port = ProgramPort,
+    hint = "Configure no OBS como: Media Source → Input → cole a URL"
+}));
+
+app.MapGet("/api/program/sdp", () =>
+{
+    var sdp = string.Join("\r\n", new[]
+    {
+        "v=0", "o=- 0 0 IN IP4 127.0.0.1",
+        "s=MultiCam Studio — Programa",
+        "c=IN IP4 127.0.0.1", "t=0 0",
+        $"m=video {ProgramPort} RTP/AVP 96",
+        "a=rtpmap:96 H264/90000",
+        "a=fmtp:96 packetization-mode=1", ""
+    });
+    return Results.File(Encoding.UTF8.GetBytes(sdp), "application/sdp", "multicam_programa.sdp");
+});
+
 app.MapGet("/api/events", () =>
 {
     var list = new List<object>();
@@ -581,9 +841,13 @@ while (true)
     else if (cmd == "list")
     {
         if (!devices.Any()) { Console.WriteLine("No devices."); continue; }
-        Console.WriteLine($"{"Name",-20} {"IP",-16} {"Battery",8} {"Temp",6} {"RSSI",6} {"Offset(ms)",11} {"Tally",-10} {"Preview",8}");
+        Console.WriteLine($"{"Name",-20} {"IP",-16} {"Battery",8} {"RSSI",6} {"Offset(ms)",11} {"Tally",-10} {"PreviewStatus",-16}");
         foreach (var d in devices.Values)
-            Console.WriteLine($"{d.Name,-20} {d.EndPoint?.Address,-16} {d.Battery,8}% {d.Temperature,6:F1}°C {d.WifiRssi,6}dBm {d.Offset,11:F1} {d.TallyState,-10} {d.PreviewActive,8}");
+        {
+            var pStatus = d.PreviewStatus.Length > 0 ? d.PreviewStatus : (d.PreviewActive ? "active" : "inactive");
+            var pError = d.PreviewError.Length > 0 ? $" [{d.PreviewError}]" : "";
+            Console.WriteLine($"{d.Name,-20} {d.EndPoint?.Address,-16} {d.Battery,8}% {d.WifiRssi,6}dBm {d.Offset,11:F1} {d.TallyState,-10} {pStatus}{pError}");
+        }
     }
     else if (cmd == "probe")
     {
@@ -761,6 +1025,7 @@ class DeviceInfo
     public long RttMs { get; set; }
     public List<double> Offsets { get; } = new();
     public int PreviewPort { get; set; }
+    public int RelayPort => PreviewPort + 1000;
     public bool PreviewActive { get; set; }
     public UdpClient? PreviewSocket { get; set; }
     public string TallyState { get; set; } = "inactive";
@@ -772,6 +1037,10 @@ class DeviceInfo
     public long LastTelemetrySendTs { get; set; }
     public long LastTelemetryArrivalTs { get; set; }
     public double JitterMs { get; set; }
+    // preview diagnostics
+    public string PreviewStatus { get; set; } = "";
+    public string PreviewError { get; set; } = "";
+    public long LastPreviewRequestTs { get; set; }
 }
 
 record SessionInfo(string Id, string Token, long StartedAt);

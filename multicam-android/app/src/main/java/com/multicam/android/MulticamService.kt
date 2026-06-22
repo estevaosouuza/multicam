@@ -1,23 +1,30 @@
 package com.multicam.android
 
+import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Binder
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
 import android.util.Log
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
+import android.view.Surface
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
-import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,7 +32,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -38,26 +44,42 @@ import java.util.UUID
 
 class MulticamService : LifecycleService() {
 
+    // ─── Local Binder (for Activity to access service methods) ───────────────
+    inner class LocalBinder : Binder() {
+        fun getService(): MulticamService = this@MulticamService
+    }
+    private val binder = LocalBinder()
+
+    override fun onBind(intent: Intent): IBinder {
+        super.onBind(intent)
+        return binder
+    }
+
     companion object {
         const val TAG = "MulticamService"
         const val DISCOVERY_PORT = 54321
         const val CHANNEL_ID = "multicam_service"
         const val ACTION_TALLY = "com.multicam.android.TALLY_UPDATE"
         const val ACTION_STATUS = "com.multicam.android.STATUS_UPDATE"
+        const val ACTION_PREVIEW = "com.multicam.android.PREVIEW_UPDATE"
         const val EXTRA_TALLY_STATE = "tally_state"
         const val EXTRA_STATUS = "status"
+        const val EXTRA_IP = "device_ip"
+        const val EXTRA_PREVIEW_STATUS = "preview_status"
+        const val EXTRA_PREVIEW_DETAIL = "preview_detail"
+        const val EXTRA_SENSOR_ORIENTATION = "sensor_orientation"
+        const val EXTRA_ENC_W = "enc_w"
+        const val EXTRA_ENC_H = "enc_h"
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + Job())
 
-    private val deviceId: String = UUID.randomUUID().toString()
-    private var deviceName: String = Build.MODEL ?: "android"
+    private lateinit var deviceId: String
+    private lateinit var deviceName: String
 
     @Volatile private var running = false
     @Volatile private var serverAddress: InetAddress? = null
-    @Volatile private var serverPort = DISCOVERY_PORT
 
-    // Encoder state
     @Volatile private var previewEncoderRunning = false
     @Volatile private var previewServerIp: String? = null
     @Volatile private var previewServerPort: Int = 0
@@ -66,20 +88,83 @@ class MulticamService : LifecycleService() {
     @Volatile private var programServerIp: String? = null
     @Volatile private var programServerPort: Int = 0
 
-    // Tally
     @Volatile private var currentTallyState = "inactive"
 
-    // RTP counters
     @Volatile private var rtpSeqPreview: Int = 0
     @Volatile private var rtpSeqProgram: Int = 0
     @Volatile private var packetsSentPreview: Long = 0L
     @Volatile private var packetsSentProgram: Long = 0L
 
-    @Volatile private var activeCameraProvider: ProcessCameraProvider? = null
+    @Volatile private var previewStatus = "idle"
+    @Volatile private var previewError = ""
+
+    // ─── Preview display surface (from Activity's TextureView) ───────────────
+    @Volatile private var pendingPreviewTexture: android.graphics.SurfaceTexture? = null
+    @Volatile private var previewDisplaySurface: Surface? = null
+    @Volatile private var needsSessionRebuild = false
+    @Volatile var encWidthForTexture = 0
+    @Volatile var encHeightForTexture = 0
+    @Volatile var lastSensorOrientation = 90
+
+    // ─── Camera selection ─────────────────────────────────────────────────────
+    @Volatile var currentCameraFacing = android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
+
+    private data class PreviewParams(
+        val serverIp: String, val port: Int,
+        val resolution: String, val fps: Int, val bitrate: Int
+    )
+    @Volatile private var lastPreviewParams: PreviewParams? = null
+
+    fun switchCamera() {
+        currentCameraFacing = if (currentCameraFacing == android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK)
+            android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
+        else
+            android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
+        val params = lastPreviewParams ?: return
+        scope.launch {
+            stopPreviewStream()
+            delay(400)
+            startPreviewStream(params.serverIp, params.port, params.resolution, params.fps, params.bitrate)
+        }
+    }
+
+    fun setPreviewTexture(texture: android.graphics.SurfaceTexture?) {
+        synchronized(this) {
+            if (texture == null) {
+                previewDisplaySurface?.release()
+                previewDisplaySurface = null
+                pendingPreviewTexture = null
+            } else if (encWidthForTexture > 0) {
+                previewDisplaySurface?.release()
+                texture.setDefaultBufferSize(encWidthForTexture, encHeightForTexture)
+                previewDisplaySurface = Surface(texture)
+                pendingPreviewTexture = null
+            } else {
+                pendingPreviewTexture = texture
+                previewDisplaySurface?.release()
+                previewDisplaySurface = null
+            }
+            needsSessionRebuild = true
+        }
+    }
+
+    private fun applyPendingTexture(encW: Int, encH: Int) {
+        val tex = pendingPreviewTexture ?: return
+        pendingPreviewTexture = null
+        previewDisplaySurface?.release()
+        tex.setDefaultBufferSize(encW, encH)
+        previewDisplaySurface = Surface(tex)
+    }
 
     override fun onCreate() {
         super.onCreate()
-        startForeground(1, buildNotification("Iniciando..."))
+        deviceId = getOrCreateDeviceId()
+        deviceName = Build.MODEL ?: "android"
+
+        // API 29+ (minSdk) requires foreground service type for camera access in background.
+        // MIUI enforces this even on API 29-33; without it camera is killed in background.
+        startForeground(1, buildNotification("Iniciando..."), ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+
         running = true
         startNetworking()
         Log.i(TAG, "MulticamService started — deviceId=$deviceId")
@@ -93,6 +178,13 @@ class MulticamService : LifecycleService() {
         Log.i(TAG, "MulticamService destroyed")
     }
 
+    private fun getOrCreateDeviceId(): String {
+        val prefs = getSharedPreferences("multicam", Context.MODE_PRIVATE)
+        return prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also { id ->
+            prefs.edit().putString("device_id", id).apply()
+        }
+    }
+
     // ─── Networking ──────────────────────────────────────────────────────────
 
     private fun startNetworking() {
@@ -104,9 +196,8 @@ class MulticamService : LifecycleService() {
 
             val ip = getLocalIp()
             updateNotification("Ativo — $ip")
-            broadcast(ACTION_STATUS, EXTRA_STATUS to "Ativo ($ip)")
+            broadcast(ACTION_STATUS, EXTRA_STATUS to "Ativo", EXTRA_IP to ip)
 
-            // Announce loop
             launch {
                 while (isActive && running) {
                     sendAnnounce(socket, ip)
@@ -114,7 +205,6 @@ class MulticamService : LifecycleService() {
                 }
             }
 
-            // Listen loop
             val buf = ByteArray(65535)
             while (isActive && running) {
                 try {
@@ -169,7 +259,18 @@ class MulticamService : LifecycleService() {
                     serverAddress = packet.address
                     previewServerIp = senderIp
                     previewServerPort = port
-                    scope.launch { startPreviewStream(senderIp, port, resolution, fps, bitrate) }
+                    if (!previewEncoderRunning) {
+                        scope.launch {
+                            // Local retry loop: handles transient camera interruptions (thermal, privacy)
+                            for (attempt in 0..4) {
+                                if (!running) break
+                                startPreviewStream(senderIp, port, resolution, fps, bitrate)
+                                if (!running || previewStatus == "stopped") break
+                                Log.w(TAG, "preview ended status=$previewStatus, local retry ${attempt+1}/5 in 2s")
+                                delay(2000L)
+                            }
+                        }
+                    }
                 }
 
                 "request_stream" -> {
@@ -189,11 +290,9 @@ class MulticamService : LifecycleService() {
                 }
 
                 "stop_stream" -> {
-                    Log.i(TAG, "stop_stream received")
                     scope.launch {
                         stopProgramStream()
                         delay(300)
-                        // Restart preview after program ends
                         val pIp = previewServerIp
                         if (pIp != null && previewServerPort > 0) {
                             startPreviewStream(pIp, previewServerPort, "360p", 15, 300_000)
@@ -201,10 +300,7 @@ class MulticamService : LifecycleService() {
                     }
                 }
 
-                "stop_preview" -> {
-                    Log.i(TAG, "stop_preview received")
-                    stopPreviewStream()
-                }
+                "stop_preview" -> stopPreviewStream()
 
                 "tally" -> {
                     val state = jo.optString("state", "inactive")
@@ -214,12 +310,7 @@ class MulticamService : LifecycleService() {
                     Log.i(TAG, "tally=$state")
                 }
 
-                "command" -> {
-                    val action = jo.optString("action")
-                    val executeAt = jo.optLong("execute_at", 0L)
-                    Log.i(TAG, "command action=$action executeAt=$executeAt")
-                    // TODO: schedule execution at executeAt using clock offset
-                }
+                "command" -> Log.i(TAG, "command: ${jo.optString("action")}")
 
                 else -> Log.v(TAG, "unknown type=$type from $senderIp")
             }
@@ -230,19 +321,19 @@ class MulticamService : LifecycleService() {
 
     private fun sendAnnounce(socket: DatagramSocket, ip: String) {
         try {
-            val battery = getBatteryLevel()
-            val rssi = getWifiRssi()
             val jo = JSONObject().apply {
                 put("type", "announce")
                 put("device_id", deviceId)
                 put("name", deviceName)
                 put("ip", ip)
-                put("battery", battery)
+                put("battery", getBatteryLevel())
                 put("temperature", 0.0)
-                put("wifi_rssi", rssi)
+                put("wifi_rssi", getWifiRssi())
                 put("resolutions", org.json.JSONArray(listOf("360p", "720p", "1080p")))
                 put("fps", org.json.JSONArray(listOf(15, 30, 60)))
                 put("codecs", org.json.JSONArray(listOf("h264")))
+                put("preview_status", previewStatus)
+                if (previewError.isNotEmpty()) put("preview_error", previewError)
                 put("timestamp", System.currentTimeMillis())
             }
             val data = jo.toString().toByteArray(StandardCharsets.UTF_8)
@@ -252,67 +343,250 @@ class MulticamService : LifecycleService() {
         }
     }
 
-    // ─── Preview stream (continuous, low quality) ────────────────────────────
+    private fun sendStatusUpdate(serverIp: String, status: String, error: String = "") {
+        try {
+            val jo = JSONObject().apply {
+                put("type", "status_update")
+                put("device_id", deviceId)
+                put("preview_status", status)
+                if (error.isNotEmpty()) put("preview_error", error)
+            }
+            val data = jo.toString().toByteArray()
+            DatagramSocket().use { sock ->
+                sock.send(DatagramPacket(data, data.size, InetAddress.getByName(serverIp), DISCOVERY_PORT))
+            }
+            Log.d(TAG, "status_update → $serverIp: $status")
+        } catch (ex: Exception) {
+            Log.w(TAG, "sendStatusUpdate failed: ${ex.message}")
+        }
+    }
+
+    // ─── Camera2 helpers ─────────────────────────────────────────────────────
+
+    private fun getBackCameraId(cameraManager: CameraManager): String? {
+        val ids = cameraManager.cameraIdList.filter { id ->
+            try { cameraManager.getCameraCharacteristics(id)
+                .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            } catch (_: Exception) { false }
+        }
+        // Prefer non-legacy cameras; on multi-camera phones (Redmi) the main sensor may not be first
+        return ids.firstOrNull { id ->
+            try {
+                val lvl = cameraManager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+                lvl != CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
+            } catch (_: Exception) { false }
+        } ?: ids.firstOrNull()
+    }
+
+    private fun getFrontCameraId(cameraManager: CameraManager): String? {
+        val ids = cameraManager.cameraIdList.filter { id ->
+            try { cameraManager.getCameraCharacteristics(id)
+                .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+            } catch (_: Exception) { false }
+        }
+        return ids.firstOrNull { id ->
+            try {
+                val lvl = cameraManager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+                lvl != CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY
+            } catch (_: Exception) { false }
+        } ?: ids.firstOrNull()
+    }
+
+    // Seleciona a resolução suportada mais próxima da desejada
+    private fun getBestSize(cameraManager: CameraManager, cameraId: String, reqW: Int, reqH: Int): Pair<Int, Int> {
+        return try {
+            val map = cameraManager.getCameraCharacteristics(cameraId)
+                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return reqW to reqH
+            val sizes = map.getOutputSizes(android.graphics.SurfaceTexture::class.java)
+                ?: return reqW to reqH
+            Log.i(TAG, "Camera output sizes: ${sizes.take(10).joinToString()}")
+            val best = sizes.minByOrNull { Math.abs(it.width.toLong() * it.height - reqW.toLong() * reqH) }
+            best?.let { it.width to it.height } ?: (reqW to reqH)
+        } catch (e: Exception) {
+            Log.w(TAG, "getBestSize failed: ${e.message}")
+            reqW to reqH
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun openCameraDevice(cameraManager: CameraManager, cameraId: String): CameraDevice =
+        suspendCancellableCoroutine { cont ->
+            cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    if (cont.isActive) cont.resume(camera)
+                }
+                override fun onDisconnected(camera: CameraDevice) {
+                    camera.close()
+                    if (cont.isActive) cont.resumeWithException(Exception("Camera disconnected"))
+                }
+                override fun onError(camera: CameraDevice, error: Int) {
+                    camera.close()
+                    if (cont.isActive) cont.resumeWithException(Exception("Camera device error $error"))
+                }
+            }, Handler(Looper.getMainLooper()))
+        }
+
+    private suspend fun createCaptureSession(camera: CameraDevice, surfaces: List<Surface>): CameraCaptureSession =
+        suspendCancellableCoroutine { cont ->
+            camera.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    if (cont.isActive) cont.resume(session)
+                }
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    if (cont.isActive) cont.resumeWithException(Exception("Capture session configure failed"))
+                }
+            }, Handler(Looper.getMainLooper()))
+        }
+
+    // ─── Preview stream (Camera2 + MediaCodec, contínuo, baixa qualidade) ────
 
     private suspend fun startPreviewStream(serverIp: String, port: Int, resolution: String, fps: Int, bitrate: Int) {
         if (previewEncoderRunning) return
         previewEncoderRunning = true
-        Log.i(TAG, "startPreviewStream → $serverIp:$port res=$resolution fps=$fps bitrate=$bitrate")
+        lastPreviewParams = PreviewParams(serverIp, port, resolution, fps, bitrate)
+        previewStatus = "starting"
+        previewError = ""
+        sendStatusUpdate(serverIp, "starting")
+        Log.i(TAG, "startPreviewStream → $serverIp:$port res=$resolution fps=$fps facing=$currentCameraFacing")
+
+        var codec: MediaCodec? = null
+        var camera: CameraDevice? = null
+        var session: CameraCaptureSession? = null
+        var udpSocket: DatagramSocket? = null
 
         try {
-            val (width, height) = resolutionToPair(resolution)
-            val codec = setupEncoder(width, height, fps, bitrate) ?: run {
-                previewEncoderRunning = false
-                return
-            }
+            val cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = when (currentCameraFacing) {
+                android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT ->
+                    getFrontCameraId(cameraManager) ?: getBackCameraId(cameraManager)
+                else -> getBackCameraId(cameraManager)
+            } ?: cameraManager.cameraIdList.firstOrNull()
+              ?: throw Exception("Nenhuma câmera encontrada")
 
-            val surface = codec.createInputSurface()
+            val (reqW, reqH) = resolutionToPair(resolution)
+            val cameraPreferred = getBestSize(cameraManager, cameraId, reqW, reqH)
+            // Try camera-preferred size then standard fallbacks — some devices reject non-standard sizes
+            val sizeCandidates = listOf(cameraPreferred, 640 to 480, 480 to 360, 320 to 240).distinct()
+            var encW = reqW
+            var encH = reqH
+            for ((w, h) in sizeCandidates) {
+                val c = setupEncoder(w, h, fps, bitrate)
+                if (c != null) { codec = c; encW = w; encH = h; break }
+            }
+            if (codec == null) throw Exception("setupEncoder falhou para todas as resoluções")
+            Log.i(TAG, "Encoder size: ${encW}x${encH} (requested ${reqW}x${reqH})")
+            sendStatusUpdate(serverIp, "size_${encW}x${encH}")
+
+            synchronized(this) {
+                encWidthForTexture = encW
+                encHeightForTexture = encH
+                applyPendingTexture(encW, encH)
+            }
+            val encoderSurface = codec.createInputSurface()
             codec.start()
+            sendStatusUpdate(serverIp, "encoder_ready")
 
-            // getCameraProvider usa ListenableFuture no executor principal — sem bloquear main thread
-            val cameraProvider = getCameraProvider()
-            activeCameraProvider = cameraProvider
-            val previewUseCase = Preview.Builder().build()
-            previewUseCase.setSurfaceProvider { req ->
-                req.provideSurface(surface, Runnable::run, androidx.core.util.Consumer { })
-            }
-            // bindToLifecycle OBRIGATÓRIO na main thread
-            withContext(Dispatchers.Main) {
-                cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(this@MulticamService, CameraSelector.DEFAULT_BACK_CAMERA, previewUseCase)
-            }
+            camera = openCameraDevice(cameraManager, cameraId)
+            val sensorOrientation = try {
+                cameraManager.getCameraCharacteristics(cameraId)
+                    .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            } catch (_: Exception) { 90 }
+            lastSensorOrientation = sensorOrientation
+            sendStatusUpdate(serverIp, "camera_opened")
 
-            val udpSocket = DatagramSocket()
+            // ── Snapshot pattern: currentDisplaySurf é capturado no momento
+            // da criação da sessão e repassado para buildRequest, garantindo
+            // que a requisição só adiciona superfícies que estão na sessão.
+            var currentDisplaySurf: Surface? = previewDisplaySurface
+            needsSessionRebuild = false   // já capturamos o estado atual
+
+            fun buildSurfaces(disp: Surface?) =
+                mutableListOf(encoderSurface).also { if (disp != null) it.add(disp) }
+
+            fun buildRequest(disp: Surface?) =
+                camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                    addTarget(encoderSurface)
+                    if (disp != null) addTarget(disp)
+                }.build()
+
+            session = createCaptureSession(camera, buildSurfaces(currentDisplaySurf))
+            session.setRepeatingRequest(buildRequest(currentDisplaySurf), null, Handler(Looper.getMainLooper()))
+
+            previewStatus = "camera_streaming"
+            sendStatusUpdate(serverIp, "camera_streaming")
+            broadcast(ACTION_PREVIEW,
+                EXTRA_PREVIEW_STATUS to "camera_streaming",
+                EXTRA_PREVIEW_DETAIL to "${encW}x${encH}",
+                EXTRA_SENSOR_ORIENTATION to sensorOrientation.toString(),
+                EXTRA_ENC_W to encW.toString(),
+                EXTRA_ENC_H to encH.toString()
+            )
+
+            udpSocket = DatagramSocket()
             val serverAddr = InetAddress.getByName(serverIp)
             val bufInfo = MediaCodec.BufferInfo()
             val ssrc = (Math.random() * Int.MAX_VALUE).toInt()
+            var loopIter = 0L
 
             while (previewEncoderRunning && running) {
+                // Só reconstrói a sessão se a superfície de exibição mudou
+                if (needsSessionRebuild) {
+                    needsSessionRebuild = false
+                    synchronized(this) { applyPendingTexture(encW, encH) }
+                    val newDisplaySurf = previewDisplaySurface
+                    if (newDisplaySurf !== currentDisplaySurf) {
+                        currentDisplaySurf = newDisplaySurf
+                        try { session?.stopRepeating(); session?.close() } catch (_: Exception) {}
+                        session = createCaptureSession(camera, buildSurfaces(currentDisplaySurf))
+                        session.setRepeatingRequest(buildRequest(currentDisplaySurf), null, Handler(Looper.getMainLooper()))
+                        Log.i(TAG, "session rebuilt — displaySurf=${currentDisplaySurf != null}")
+                    }
+                }
+
                 val outIdx = codec.dequeueOutputBuffer(bufInfo, 10_000)
+                loopIter++
                 if (outIdx >= 0) {
                     val outBuf = codec.getOutputBuffer(outIdx)
                     if (outBuf != null && bufInfo.size > 0) {
                         val nal = ByteArray(bufInfo.size)
                         outBuf.get(nal)
-                        sendRtp(udpSocket, nal, serverAddr, port, ssrc, rtpSeqPreview, fps)
+                        sendRtpFragmented(udpSocket, nal, serverAddr, port, ssrc, rtpSeqPreview)
                         rtpSeqPreview = (rtpSeqPreview + 1) and 0xFFFF
                         packetsSentPreview++
+                        if (packetsSentPreview == 1L) {
+                            previewStatus = "streaming"
+                            sendStatusUpdate(serverIp, "streaming")
+                            broadcast(ACTION_PREVIEW, EXTRA_PREVIEW_STATUS to "streaming", EXTRA_PREVIEW_DETAIL to "${encW}x${encH} · ${fps}fps")
+                        }
                     }
                     codec.releaseOutputBuffer(outIdx, false)
                 } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    Log.d(TAG, "preview encoder format changed")
+                    Log.i(TAG, "preview: format changed at iter $loopIter")
+                }
+                if (packetsSentPreview == 0L && loopIter == 300L) {
+                    sendStatusUpdate(serverIp, "no_frames_300iters")
+                    Log.w(TAG, "preview: 300 iters, 0 frames — cameraId=$cameraId displaySurf=${currentDisplaySurf != null}")
                 }
             }
 
-            withContext(Dispatchers.Main) { cameraProvider.unbindAll() }
-            codec.stop()
-            codec.release()
-            udpSocket.close()
-            Log.i(TAG, "preview stream stopped")
+            previewStatus = "stopped"
+            Log.i(TAG, "preview stopped — sent=$packetsSentPreview packets")
         } catch (ex: Exception) {
+            previewStatus = "error"
+            previewError = ex.javaClass.simpleName + ": " + (ex.message ?: "unknown")
+            sendStatusUpdate(serverIp, "error", previewError)
             Log.e(TAG, "preview stream error: ${ex.message}", ex)
         } finally {
             previewEncoderRunning = false
+            synchronized(this) { encWidthForTexture = 0; encHeightForTexture = 0 }
+            try { session?.stopRepeating() } catch (_: Exception) {}
+            try { session?.close() } catch (_: Exception) {}
+            try { camera?.close() } catch (_: Exception) {}
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
+            try { udpSocket?.close() } catch (_: Exception) {}
         }
     }
 
@@ -321,39 +595,45 @@ class MulticamService : LifecycleService() {
         Log.i(TAG, "stopPreviewStream requested")
     }
 
-    // ─── Program stream (high quality, on demand) ────────────────────────────
+    // ─── Program stream (Camera2 + MediaCodec, alta qualidade, sob demanda) ──
 
     private suspend fun startProgramStream(serverIp: String, port: Int, resolution: String, fps: Int, bitrate: Int) {
         if (programEncoderRunning) return
         programEncoderRunning = true
         Log.i(TAG, "startProgramStream → $serverIp:$port res=$resolution fps=$fps bitrate=$bitrate")
 
-        try {
-            val (width, height) = resolutionToPair(resolution)
-            val codec = setupEncoder(width, height, fps, bitrate) ?: run {
-                programEncoderRunning = false
-                return
-            }
+        var codec: MediaCodec? = null
+        var camera: CameraDevice? = null
+        var session: CameraCaptureSession? = null
+        var udpSocket: DatagramSocket? = null
+        var telemetrySocket: DatagramSocket? = null
 
+        try {
+            val cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = getBackCameraId(cameraManager)
+                ?: throw Exception("Câmera traseira não encontrada")
+
+            val (reqW, reqH) = resolutionToPair(resolution)
+            val (encW, encH) = getBestSize(cameraManager, cameraId, reqW, reqH)
+            Log.i(TAG, "Program encoder size: ${encW}x${encH}")
+
+            codec = setupEncoder(encW, encH, fps, bitrate)
+                ?: throw Exception("setupEncoder falhou")
             val surface = codec.createInputSurface()
             codec.start()
 
-            val cameraProvider = getCameraProvider()
-            activeCameraProvider = cameraProvider
-            val previewUseCase = Preview.Builder().build()
-            previewUseCase.setSurfaceProvider { req ->
-                req.provideSurface(surface, Runnable::run, androidx.core.util.Consumer { })
-            }
-            withContext(Dispatchers.Main) {
-                cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(this@MulticamService, CameraSelector.DEFAULT_BACK_CAMERA, previewUseCase)
-            }
+            camera = openCameraDevice(cameraManager, cameraId)
+            session = createCaptureSession(camera, listOf(surface))
+            val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(surface)
+            }.build()
+            session.setRepeatingRequest(request, null, Handler(Looper.getMainLooper()))
 
-            val udpSocket = DatagramSocket()
+            udpSocket = DatagramSocket()
+            telemetrySocket = DatagramSocket()
             val serverAddr = InetAddress.getByName(serverIp)
             val bufInfo = MediaCodec.BufferInfo()
             val ssrc = (Math.random() * Int.MAX_VALUE).toInt()
-            val telemetrySocket = DatagramSocket()
 
             while (programEncoderRunning && running) {
                 val outIdx = codec.dequeueOutputBuffer(bufInfo, 10_000)
@@ -362,7 +642,7 @@ class MulticamService : LifecycleService() {
                     if (outBuf != null && bufInfo.size > 0) {
                         val nal = ByteArray(bufInfo.size)
                         outBuf.get(nal)
-                        sendRtpFragmented(udpSocket, nal, serverAddr, port, ssrc, rtpSeqProgram, fps)
+                        sendRtpFragmented(udpSocket, nal, serverAddr, port, ssrc, rtpSeqProgram)
                         rtpSeqProgram = (rtpSeqProgram + 1) and 0xFFFF
                         packetsSentProgram++
                         sendTelemetry(telemetrySocket, serverAddr, rtpSeqProgram, packetsSentProgram)
@@ -371,16 +651,18 @@ class MulticamService : LifecycleService() {
                 }
             }
 
-            withContext(Dispatchers.Main) { cameraProvider.unbindAll() }
-            codec.stop()
-            codec.release()
-            udpSocket.close()
-            telemetrySocket.close()
-            Log.i(TAG, "program stream stopped")
+            Log.i(TAG, "program stopped — sent=$packetsSentProgram")
         } catch (ex: Exception) {
             Log.e(TAG, "program stream error: ${ex.message}", ex)
         } finally {
             programEncoderRunning = false
+            try { session?.stopRepeating() } catch (_: Exception) {}
+            try { session?.close() } catch (_: Exception) {}
+            try { camera?.close() } catch (_: Exception) {}
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
+            try { udpSocket?.close() } catch (_: Exception) {}
+            try { telemetrySocket?.close() } catch (_: Exception) {}
         }
     }
 
@@ -389,18 +671,7 @@ class MulticamService : LifecycleService() {
         Log.i(TAG, "stopProgramStream requested")
     }
 
-    // ─── Camera provider (converte ListenableFuture em suspend) ─────────────
-
-    private suspend fun getCameraProvider(): ProcessCameraProvider =
-        suspendCancellableCoroutine { cont ->
-            val future = ProcessCameraProvider.getInstance(this@MulticamService)
-            future.addListener({
-                try { cont.resume(future.get()) }
-                catch (ex: Exception) { cont.resumeWithException(ex) }
-            }, ContextCompat.getMainExecutor(this@MulticamService))
-        }
-
-    // ─── RTP helpers ─────────────────────────────────────────────────────────
+    // ─── RTP / Encoder helpers ────────────────────────────────────────────────
 
     private fun setupEncoder(width: Int, height: Int, fps: Int, bitrate: Int): MediaCodec? {
         return try {
@@ -410,16 +681,22 @@ class MulticamService : LifecycleService() {
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             }
-            val codec = MediaCodec.createEncoderByType("video/avc")
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            codec
+            val c = MediaCodec.createEncoderByType("video/avc")
+            try {
+                c.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                c
+            } catch (ex: Exception) {
+                Log.w(TAG, "encoder configure failed at ${width}x${height}: ${ex.message}")
+                try { c.release() } catch (_: Exception) {}
+                null
+            }
         } catch (ex: Exception) {
-            Log.e(TAG, "encoder setup failed: ${ex.message}")
+            Log.e(TAG, "encoder create failed: ${ex.message}")
             null
         }
     }
 
-    private fun sendRtp(socket: DatagramSocket, nal: ByteArray, addr: InetAddress, port: Int, ssrc: Int, seq: Int, fps: Int) {
+    private fun sendRtp(socket: DatagramSocket, nal: ByteArray, addr: InetAddress, port: Int, ssrc: Int, seq: Int) {
         val ts = (System.currentTimeMillis() * 90000 / 1000).toInt()
         val rtp = ByteArray(12 + nal.size)
         rtp[0] = 0x80.toByte()
@@ -438,47 +715,33 @@ class MulticamService : LifecycleService() {
         socket.send(DatagramPacket(rtp, rtp.size, addr, port))
     }
 
-    private fun sendRtpFragmented(socket: DatagramSocket, nal: ByteArray, addr: InetAddress, port: Int, ssrc: Int, seq: Int, fps: Int) {
+    private fun sendRtpFragmented(socket: DatagramSocket, nal: ByteArray, addr: InetAddress, port: Int, ssrc: Int, seq: Int) {
         val mtu = 1200
-        val maxPayload = mtu - 14 // 12 RTP + 2 FU-A
-        if (nal.size <= mtu - 12) {
-            sendRtp(socket, nal, addr, port, ssrc, seq, fps)
-            return
-        }
+        if (nal.size <= mtu - 12) { sendRtp(socket, nal, addr, port, ssrc, seq); return }
         val nalHeader = nal[0]
         val nalType = nalHeader.toInt() and 0x1F
         val fuIndicator = ((nalHeader.toInt() and 0xE0) or 28).toByte()
-        var offset = 1
-        var localSeq = seq
+        var offset = 1; var localSeq = seq
         val ts = (System.currentTimeMillis() * 90000 / 1000).toInt()
         while (offset < nal.size) {
-            val chunkSize = minOf(maxPayload, nal.size - offset)
+            val chunkSize = minOf(mtu - 14, nal.size - offset)
             val isLast = (offset + chunkSize) >= nal.size
-            val isFirst = offset == 1
             val fuHeader = when {
-                isFirst -> ((1 shl 7) or (nalType and 0x1F)).toByte()
+                offset == 1 -> ((1 shl 7) or (nalType and 0x1F)).toByte()
                 isLast -> ((1 shl 6) or (nalType and 0x1F)).toByte()
                 else -> (nalType and 0x1F).toByte()
             }
-            val rtp = ByteArray(12 + 1 + 1 + chunkSize)
-            rtp[0] = 0x80.toByte()
-            rtp[1] = if (isLast) (96 or 0x80).toByte() else 96.toByte()
-            rtp[2] = ((localSeq shr 8) and 0xFF).toByte()
-            rtp[3] = (localSeq and 0xFF).toByte()
-            rtp[4] = ((ts shr 24) and 0xFF).toByte()
-            rtp[5] = ((ts shr 16) and 0xFF).toByte()
-            rtp[6] = ((ts shr 8) and 0xFF).toByte()
-            rtp[7] = (ts and 0xFF).toByte()
-            rtp[8] = ((ssrc shr 24) and 0xFF).toByte()
-            rtp[9] = ((ssrc shr 16) and 0xFF).toByte()
-            rtp[10] = ((ssrc shr 8) and 0xFF).toByte()
-            rtp[11] = (ssrc and 0xFF).toByte()
-            rtp[12] = fuIndicator
-            rtp[13] = fuHeader
+            val rtp = ByteArray(14 + chunkSize)
+            rtp[0] = 0x80.toByte(); rtp[1] = if (isLast) (96 or 0x80).toByte() else 96.toByte()
+            rtp[2] = ((localSeq shr 8) and 0xFF).toByte(); rtp[3] = (localSeq and 0xFF).toByte()
+            rtp[4] = ((ts shr 24) and 0xFF).toByte(); rtp[5] = ((ts shr 16) and 0xFF).toByte()
+            rtp[6] = ((ts shr 8) and 0xFF).toByte(); rtp[7] = (ts and 0xFF).toByte()
+            rtp[8] = ((ssrc shr 24) and 0xFF).toByte(); rtp[9] = ((ssrc shr 16) and 0xFF).toByte()
+            rtp[10] = ((ssrc shr 8) and 0xFF).toByte(); rtp[11] = (ssrc and 0xFF).toByte()
+            rtp[12] = fuIndicator; rtp[13] = fuHeader
             System.arraycopy(nal, offset, rtp, 14, chunkSize)
             socket.send(DatagramPacket(rtp, rtp.size, addr, port))
-            localSeq = (localSeq + 1) and 0xFFFF
-            offset += chunkSize
+            localSeq = (localSeq + 1) and 0xFFFF; offset += chunkSize
         }
     }
 
@@ -524,9 +787,9 @@ class MulticamService : LifecycleService() {
 
     private fun resolutionToPair(resolution: String): Pair<Int, Int> = when (resolution) {
         "1080p" -> 1920 to 1080
-        "720p" -> 1280 to 720
-        "480p" -> 640 to 480
-        else -> 480 to 360  // 360p default
+        "720p"  -> 1280 to 720
+        "480p"  -> 640 to 480
+        else    -> 480 to 360
     }
 
     // ─── Notification / broadcast ─────────────────────────────────────────────
@@ -551,7 +814,7 @@ class MulticamService : LifecycleService() {
     }
 
     private fun broadcast(action: String, vararg extras: Pair<String, String>) {
-        val intent = Intent(action)
+        val intent = Intent(action).setPackage(packageName)
         extras.forEach { (k, v) -> intent.putExtra(k, v) }
         sendBroadcast(intent)
     }

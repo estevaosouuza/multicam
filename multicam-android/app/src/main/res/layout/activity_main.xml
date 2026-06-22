@@ -1,69 +1,276 @@
 <?xml version="1.0" encoding="utf-8"?>
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#000000">
 
-    <!-- Tally overlay (full-screen color) -->
+    <!-- Camera live preview (full screen, behind everything) -->
+    <TextureView
+        android:id="@+id/textureView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"/>
+
+    <!-- Tally color overlay -->
     <View
         android:id="@+id/view_tally_overlay"
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:background="#00000000" />
+        android:layout_height="match_parent"/>
 
-    <!-- Main content -->
+    <!-- ── Top header ──────────────────────────────────────────────────── -->
     <LinearLayout
+        android:id="@+id/layout_header"
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:gravity="center"
-        android:orientation="vertical"
-        android:padding="32dp">
+        android:layout_height="52dp"
+        android:layout_gravity="top"
+        android:background="#CC0A1520"
+        android:gravity="center_vertical"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp">
 
+        <ImageView
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:background="@color/bg_dark"
+            android:padding="3dp"
+            android:src="@drawable/ic_launcher_foreground"
+            android:contentDescription="MultiCam Studio"/>
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginStart="10dp"
+            android:orientation="vertical">
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="MultiCam Studio"
+                android:textColor="@color/text_primary"
+                android:textSize="14sp"
+                android:textStyle="bold"/>
+            <TextView
+                android:id="@+id/tv_device_name"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Câmera"
+                android:textColor="@color/text_muted"
+                android:textSize="11sp"/>
+        </LinearLayout>
+
+        <View
+            android:id="@+id/view_status_dot"
+            android:layout_width="10dp"
+            android:layout_height="10dp"
+            android:background="@drawable/shape_dot"
+            android:backgroundTint="@color/color_inactive"/>
+    </LinearLayout>
+
+    <!-- ── Tally banner (shown when program/preview) ──────────────────── -->
+    <LinearLayout
+        android:id="@+id/layout_tally_banner"
+        android:layout_width="match_parent"
+        android:layout_height="56dp"
+        android:layout_gravity="top"
+        android:layout_marginTop="52dp"
+        android:gravity="center"
+        android:visibility="gone">
         <TextView
             android:id="@+id/tv_tally"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:textColor="#FFFFFF"
-            android:textSize="48sp"
+            android:textSize="28sp"
             android:textStyle="bold"
-            android:visibility="gone" />
+            android:letterSpacing="0.1"/>
+    </LinearLayout>
 
-        <TextView
-            android:layout_width="wrap_content"
+    <!-- ── Bottom info + controls panel ──────────────────────────────── -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:background="#E50A1520"
+        android:orientation="vertical">
+
+        <!-- Info chips row -->
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="32dp"
-            android:text="MultiCam Studio"
-            android:textColor="#FFFFFF"
-            android:textSize="24sp"
-            android:textStyle="bold" />
+            android:gravity="center_vertical"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
+            android:paddingTop="10dp"
+            android:paddingBottom="6dp">
 
+            <!-- Stream status -->
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="PREVIEW"
+                    android:textColor="@color/text_muted"
+                    android:textSize="9sp"
+                    android:letterSpacing="0.1"/>
+                <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center_vertical">
+                    <View
+                        android:id="@+id/view_stream_dot"
+                        android:layout_width="7dp"
+                        android:layout_height="7dp"
+                        android:layout_marginEnd="5dp"
+                        android:background="@drawable/shape_dot"
+                        android:backgroundTint="@color/color_inactive"/>
+                    <TextView
+                        android:id="@+id/tv_stream_status"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="—"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp"/>
+                </LinearLayout>
+                <TextView
+                    android:id="@+id/tv_stream_detail"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text=""
+                    android:textColor="@color/text_muted"
+                    android:textSize="10sp"/>
+            </LinearLayout>
+
+            <!-- Battery -->
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:gravity="center">
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="BATERIA"
+                    android:textColor="@color/text_muted"
+                    android:textSize="9sp"
+                    android:letterSpacing="0.1"/>
+                <TextView
+                    android:id="@+id/tv_battery"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="—"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp"
+                    android:textStyle="bold"/>
+            </LinearLayout>
+
+            <!-- Wi-Fi -->
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:gravity="center">
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="WI-FI"
+                    android:textColor="@color/text_muted"
+                    android:textSize="9sp"
+                    android:letterSpacing="0.1"/>
+                <TextView
+                    android:id="@+id/tv_rssi"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="—"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp"
+                    android:textStyle="bold"/>
+            </LinearLayout>
+
+            <!-- Tally state -->
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:gravity="end">
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="TALLY"
+                    android:textColor="@color/text_muted"
+                    android:textSize="9sp"
+                    android:letterSpacing="0.1"/>
+                <TextView
+                    android:id="@+id/tv_tally_state"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="inactive"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp"/>
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Status text (IP, error) -->
         <TextView
             android:id="@+id/tv_status"
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="Parado"
-            android:textColor="#AAAAAA"
-            android:textSize="14sp" />
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
+            android:paddingBottom="6dp"
+            android:text="Serviço parado"
+            android:textColor="@color/text_muted"
+            android:textSize="10sp"/>
 
-        <Button
-            android:id="@+id/btn_start"
-            android:layout_width="200dp"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="40dp"
-            android:backgroundTint="#1976D2"
-            android:text="Iniciar Serviço"
-            android:textColor="#FFFFFF" />
+        <View android:layout_width="match_parent" android:layout_height="1dp" android:background="@color/color_divider"/>
 
-        <Button
-            android:id="@+id/btn_stop"
-            android:layout_width="200dp"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:backgroundTint="#B71C1C"
-            android:text="Parar Serviço"
-            android:textColor="#FFFFFF" />
+        <!-- Buttons -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="64dp"
+            android:gravity="center"
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp">
 
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_start"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_weight="1"
+                android:layout_marginEnd="6dp"
+                android:backgroundTint="@color/color_accent"
+                android:text="Iniciar"
+                android:textColor="#FFFFFF"
+                android:textSize="13sp"
+                app:cornerRadius="8dp"/>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_flip_camera"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:layout_marginEnd="6dp"
+                android:backgroundTint="#1A2A3A"
+                android:text="⇄"
+                android:textColor="#AAAAAA"
+                android:textSize="18sp"
+                android:padding="0dp"
+                app:cornerRadius="8dp"
+                android:contentDescription="Trocar câmera"/>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_stop"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_weight="1"
+                android:backgroundTint="@color/color_danger"
+                android:text="Parar"
+                android:textColor="#FFFFFF"
+                android:textSize="13sp"
+                app:cornerRadius="8dp"/>
+        </LinearLayout>
     </LinearLayout>
 
 </FrameLayout>
