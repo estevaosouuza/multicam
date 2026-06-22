@@ -262,8 +262,8 @@ public partial class MainWindow : Window
         var baseDir = AppContext.BaseDirectory;
         var candidates = new[]
         {
-            System.IO.Path.Combine(baseDir, @"..\..\..\..\multicam-server\bin\Release\net9.0\multicam-server.exe"),
             System.IO.Path.Combine(baseDir, @"..\..\..\..\multicam-server\bin\Debug\net9.0\multicam-server.exe"),
+            System.IO.Path.Combine(baseDir, @"..\..\..\..\multicam-server\bin\Release\net9.0\multicam-server.exe"),
             System.IO.Path.Combine(baseDir, "multicam-server.exe"),
         };
         return candidates.Select(System.IO.Path.GetFullPath).FirstOrDefault(System.IO.File.Exists);

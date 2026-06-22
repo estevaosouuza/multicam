@@ -709,18 +709,18 @@ function cut(id,allIds){
 
 function refresh(){
   fetch('/api/devices').then(function(r){return r.json();}).then(function(devs){
-    var pgm=devs.find(function(d){return d.TallyState==='program';});
-    document.getElementById('pgm').textContent=pgm?'● '+pgm.Name+' ao vivo':'Nenhuma câmera selecionada';
-    bar.innerHTML='<span style=""font-size:10px;color:#444"">Câmeras:</span>';
-    var ids=devs.map(function(d){return d.Id;});
+    var pgm=devs.find(function(d){return d.tallyState==='program';});
+    document.getElementById('pgm').textContent=pgm?'● '+pgm.name+' ao vivo':'Nenhuma câmera selecionada';
+    bar.innerHTML='<span style=""font-size:10px;color:#555"">Câmeras:</span>';
+    var ids=devs.map(function(d){return d.id;});
     devs.forEach(function(d){
       var b=document.createElement('button');
-      b.className='cbtn'+(d.TallyState==='program'?' live':'');
-      b.textContent=(d.TallyState==='program'?'🔴 ':'📷 ')+d.Name;
-      b.onclick=function(){cut(d.Id,ids);};
+      b.className='cbtn'+(d.tallyState==='program'?' live':'');
+      b.textContent=(d.tallyState==='program'?'🔴 ':'📷 ')+d.name;
+      b.onclick=function(){cut(d.id,ids);};
       bar.appendChild(b);
     });
-    if(devs.length===0) bar.innerHTML+='<span style=""color:#333;font-size:10px"">Nenhuma câmera conectada — abra o app no celular</span>';
+    if(devs.length===0) bar.innerHTML+='<span style=""color:#888;font-size:10px"">Nenhuma câmera conectada — abra o app no celular</span>';
   }).catch(function(){});
 }
 refresh();
@@ -901,6 +901,23 @@ app.MapGet("/preview/{id}/stream", async (string id, HttpContext ctx) =>
             dev.JpegSubscribers.Remove(channel.Writer);
         channel.Writer.TryComplete();
     }
+});
+
+app.MapGet("/api/debug", () => new
+{
+    program_mpegts_running  = programMpegtsProc != null && !programMpegtsProc.HasExited,
+    program_mpegts_relay    = programMpegtsRelayPort,
+    devices = devices.Values.Select(d => new
+    {
+        d.Id, d.Name, d.PreviewStatus, d.TallyState,
+        packets_recv    = d.PacketsRecv,
+        mjpeg_running   = d.MjpegFfmpegProc != null && !d.MjpegFfmpegProc.HasExited,
+        has_frame       = d.LatestJpegFrame != null,
+        subscribers     = d.JpegSubscribers.Count,
+        preview_port    = d.PreviewPort,
+        relay_port      = d.RelayPort,
+        mjpeg_port      = d.MjpegRelayPort,
+    })
 });
 
 _ = app.RunAsync();
@@ -1122,6 +1139,17 @@ void StartDeviceMjpeg(DeviceInfo dev)
         if (proc == null) return;
         dev.MjpegFfmpegProc = proc;
         Console.WriteLine($"[mjpeg] {dev.Name}: FFmpeg started (port {dev.MjpegRelayPort} → MJPEG)");
+
+        // Log FFmpeg stderr in background (errors show up in console)
+        _ = proc.StandardError.ReadToEndAsync().ContinueWith(t =>
+        {
+            var err = t.Result?.Trim();
+            if (!string.IsNullOrEmpty(err))
+            {
+                var last = err.Split('\n').LastOrDefault(l => l.Contains("Error") || l.Contains("error") || l.Contains("failed") || l.Contains("Invalid"))?.Trim();
+                if (last != null) Console.WriteLine($"[mjpeg] {dev.Name} ffmpeg: {last}");
+            }
+        });
 
         var readBuf = new byte[1 << 16];
         var carry   = new MemoryStream();
