@@ -24,6 +24,8 @@ var wsClients = new List<System.Net.WebSockets.WebSocket>();
 var wsClientLock = new object();
 var nextPreviewPort = PreviewBasePort;
 var previewPortLock = new object();
+Process? programMpegtsProc = null;
+int programMpegtsRelayPort = 0;
 
 int AllocPreviewPort() { lock (previewPortLock) { return nextPreviewPort++; } }
 
@@ -199,7 +201,6 @@ _ = Task.Run(async () =>
                         {
                             var relayEP    = new IPEndPoint(IPAddress.Loopback, capturedDevice.RelayPort);
                             var mjpegEP    = new IPEndPoint(IPAddress.Loopback, capturedDevice.MjpegRelayPort);
-                            var programEP  = new IPEndPoint(IPAddress.Loopback, ProgramPort);
                             var relaySocket = new UdpClient();
                             try
                             {
@@ -214,14 +215,7 @@ _ = Task.Run(async () =>
                                     // MJPEG relay: sempre envia para a porta MJPEG do device
                                     try { await relaySocket.SendAsync(r.Buffer, r.Buffer.Length, mjpegEP); }
                                     catch { }
-                                    // Relay de programa: OBS (7000) e browser preview (7001) — portas separadas
-                                    if (capturedDevice.TallyState == "program")
-                                    {
-                                        try { await relaySocket.SendAsync(r.Buffer, r.Buffer.Length, programEP); }
-                                        catch { }
-                                        try { await relaySocket.SendAsync(r.Buffer, r.Buffer.Length, new IPEndPoint(IPAddress.Loopback, LivePreviewPort)); }
-                                        catch { }
-                                    }
+                                    // Program MPEG-TS relay é gerenciado pelo FFmpeg via ManageProgramMpegts()
                                 }
                             }
                             catch { }
@@ -339,6 +333,15 @@ _ = Task.Run(async () =>
                         {
                             dev.PreviewStatus = newStatus;
                             Console.WriteLine($"  [preview] {dev.Name} → {newStatus}" + (root.TryGetProperty("preview_error", out var pe2) ? $" ({pe2.GetString()})" : ""));
+                            // Auto-program: se nenhuma câmera está no ar, coloca a primeira que entra em streaming
+                            if (newStatus == "streaming" && !devices.Values.Any(d => d.TallyState == "program"))
+                            {
+                                dev.TallyState = "program";
+                                await SendUdp(dev.EndPoint, new { type = "tally", state = "program" });
+                                ManageProgramMpegts();
+                                await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "tally_update", device_id = dev.Id, state = "program" }));
+                                Console.WriteLine($"  [auto-program] {dev.Name}");
+                            }
                         }
                     }
                     if (root.TryGetProperty("preview_error", out var pe)) dev.PreviewError = pe.GetString() ?? "";
@@ -378,6 +381,7 @@ _ = Task.Run(async () =>
                     removed.MjpegFfmpegProc = null;
                     Console.WriteLine($"[timeout] {removed.Name} ({removed.Id}) removed — no heartbeat for 30s");
                     LogEvent(removed.Id, "disconnect", "timeout");
+                    ManageProgramMpegts();
                     await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "device_removed", device_id = removed.Id }));
                 }
             }
@@ -426,6 +430,7 @@ app.MapPost("/api/tally", async (HttpContext ctx) =>
     {
         device.TallyState = state;
         await SendUdp(device.EndPoint, new { type = "tally", state });
+        ManageProgramMpegts();
         await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "tally_update", device_id = deviceId, state }));
         LogEvent(deviceId, "tally", state);
         return Results.Ok(new { sent = true, device_id = deviceId, state });
@@ -435,6 +440,7 @@ app.MapPost("/api/tally", async (HttpContext ctx) =>
     var bytes = Encoding.UTF8.GetBytes(payload);
     await udp.SendAsync(bytes, bytes.Length, new IPEndPoint(IPAddress.Broadcast, DiscoveryPort));
     foreach (var dev in devices.Values) dev.TallyState = state;
+    ManageProgramMpegts();
     return Results.Ok(new { sent = true, broadcast = true, state });
 });
 
@@ -577,24 +583,12 @@ app.MapGet("/live-stream", async (HttpContext ctx) =>
     const string Boundary = "multicam";
     ctx.Response.ContentType = $"multipart/x-mixed-replace; boundary={Boundary}";
 
-    var sdpPath = Path.Combine(Path.GetTempPath(), "multicam_live_preview.sdp");
-    File.WriteAllText(sdpPath,
-        "v=0\r\n" +
-        "o=- 0 0 IN IP4 127.0.0.1\r\n" +
-        "s=LivePreview\r\n" +
-        "c=IN IP4 127.0.0.1\r\n" +
-        "t=0 0\r\n" +
-        $"m=video {LivePreviewPort} RTP/AVP 96\r\n" +
-        "a=rtpmap:96 H264/90000\r\n" +
-        "a=fmtp:96 packetization-mode=1\r\n");
-
     using var proc = new Process
     {
         StartInfo = new ProcessStartInfo(ffmpegExe,
             $"-y -fflags +discardcorrupt+nobuffer -flags low_delay " +
-            $"-protocol_whitelist file,udp,rtp " +
-            $"-analyzeduration 3000000 -probesize 500000 " +
-            $"-i \"{sdpPath}\" " +
+            $"-analyzeduration 200000 -probesize 200000 " +
+            $"-i udp://@127.0.0.1:{LivePreviewPort} " +
             $"-vf fps=8,scale=640:360 -c:v mjpeg -q:v 8 -an -f image2pipe -")
         {
             RedirectStandardOutput = true,
@@ -1016,13 +1010,81 @@ while (true)
     }
 }
 
+// ─── Program MPEG-TS relay via FFmpeg (OBS porta 7000 + live-stream porta 7001) ─
+void ManageProgramMpegts()
+{
+    var pgmDevice = devices.Values.FirstOrDefault(d => d.TallyState == "program");
+    if (pgmDevice == null)
+    {
+        // Nenhuma câmera em program — matar proc se existir
+        if (programMpegtsProc != null)
+        {
+            try { programMpegtsProc.Kill(true); } catch { }
+            programMpegtsProc = null;
+            programMpegtsRelayPort = 0;
+            Console.WriteLine("[program-mpegts] stopped — no program device");
+        }
+        return;
+    }
+
+    if (programMpegtsRelayPort == pgmDevice.RelayPort && programMpegtsProc != null && !programMpegtsProc.HasExited)
+    {
+        // Já está rodando para o device correto
+        return;
+    }
+
+    // Matar proc anterior se existir
+    if (programMpegtsProc != null)
+    {
+        try { programMpegtsProc.Kill(true); } catch { }
+        programMpegtsProc = null;
+    }
+
+    var sdpPath = Path.Combine(Path.GetTempPath(), $"multicam_program_{pgmDevice.Id}.sdp");
+    File.WriteAllText(sdpPath,
+        "v=0\r\n" +
+        "o=- 0 0 IN IP4 127.0.0.1\r\n" +
+        $"s=MultiCam Program {pgmDevice.Name}\r\n" +
+        "c=IN IP4 127.0.0.1\r\n" +
+        "t=0 0\r\n" +
+        $"m=video {pgmDevice.RelayPort} RTP/AVP 96\r\n" +
+        "a=rtpmap:96 H264/90000\r\n" +
+        "a=fmtp:96 packetization-mode=1\r\n");
+
+    var args = $"-y -protocol_whitelist file,udp,rtp " +
+               $"-fflags +discardcorrupt+nobuffer -flags low_delay " +
+               $"-analyzeduration 200000 -probesize 200000 " +
+               $"-i \"{sdpPath}\" " +
+               $"-c copy " +
+               $"-f tee \"[f=mpegts]udp://127.0.0.1:{ProgramPort}|[f=mpegts]udp://127.0.0.1:{LivePreviewPort}\"";
+
+    var psi = new ProcessStartInfo(ffmpegExe, args)
+    {
+        UseShellExecute       = false,
+        CreateNoWindow        = true,
+        RedirectStandardError = true,
+        RedirectStandardOutput = true,
+    };
+
+    try
+    {
+        programMpegtsProc = Process.Start(psi);
+        programMpegtsRelayPort = pgmDevice.RelayPort;
+        Console.WriteLine($"[program-mpegts] started for {pgmDevice.Name} relay:{pgmDevice.RelayPort} → OBS:{ProgramPort} live:{LivePreviewPort}");
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[program-mpegts] failed to start FFmpeg: {ex.Message}");
+    }
+}
+
 // ─── MJPEG relay per device ───────────────────────────────────────────────────
 void StartDeviceMjpeg(DeviceInfo dev)
 {
     _ = Task.Run(async () =>
     {
         // Small delay to let the preview stream establish first
-        await Task.Delay(2000);
+        await Task.Delay(200);
         if (!dev.PreviewActive) return;
 
         var sdpPath = Path.Combine(Path.GetTempPath(), $"multicam_mjpeg_{dev.Id}.sdp");
@@ -1039,7 +1101,7 @@ void StartDeviceMjpeg(DeviceInfo dev)
         var psi = new ProcessStartInfo(ffmpegExe,
             $"-y -fflags +discardcorrupt+nobuffer -flags low_delay " +
             $"-protocol_whitelist file,udp,rtp " +
-            $"-analyzeduration 3000000 -probesize 500000 " +
+            $"-analyzeduration 200000 -probesize 200000 " +
             $"-i \"{sdpPath}\" " +
             $"-vf fps=5,scale=640:360 -c:v mjpeg -q:v 8 -an -f image2pipe -")
         {

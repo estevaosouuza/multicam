@@ -757,7 +757,7 @@ public partial class MainWindow : Window
             var ffArgs = $"-y -rtbufsize 100M -f dshow -i video=\"{camName}\" " +
                          $"-c:v libx264 -preset ultrafast -tune zerolatency " +
                          $"-b:v 2000k -maxrate 2000k -bufsize 4000k -g 30 -pix_fmt yuv420p -an " +
-                         $"-f tee \"[f=rtp]rtp://127.0.0.1:7000|[f=rtp]rtp://127.0.0.1:{LivePreviewPort}\"";
+                         $"-f tee \"[f=mpegts]udp://127.0.0.1:7000|[f=mpegts]udp://127.0.0.1:{LivePreviewPort}\"";
             var psi = new ProcessStartInfo(_ffmpegExe, ffArgs)
             {
                 UseShellExecute      = false,
@@ -823,7 +823,15 @@ public partial class MainWindow : Window
             {
                 try
                 {
+                    var camName = (CbLocalCamIndex.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "";
+                    if (string.IsNullOrEmpty(camName) || camName.Contains("Nenhuma") || camName.Contains("Detectando"))
+                    {
+                        Dispatcher.Invoke(() => TbStatus.Text = "Selecione uma webcam na lista antes de abrir o monitor.");
+                        _localCamWindow?.Close();
+                        return;
+                    }
                     var media = new Media(_libVLC, "dshow://", FromType.FromLocation);
+                    media.AddOption($":dshow-vdev={camName}");
                     media.AddOption(":live-caching=200");
                     media.AddOption(":dshow-fps=30");
                     media.AddOption(":dshow-size=1280x720");
