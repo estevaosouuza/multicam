@@ -661,57 +661,78 @@ app.MapGet("/live-stream", async (HttpContext ctx) =>
 // ── Preview ao vivo no navegador ──
 app.MapGet("/live", (HttpContext ctx) =>
 {
-    var host = ctx.Request.Host.Host;
-    var pgmDevice = devices.Values.FirstOrDefault(d => d.TallyState == "program");
-    var pgmName = pgmDevice != null ? pgmDevice.Name + " no ar" : "Nenhuma câmera selecionada";
-    var mjpegUrl = "/live-stream";
+    var html = @"<!DOCTYPE html>
+<html lang=""pt-BR""><head>
+<meta charset=""utf-8""><meta name=""viewport"" content=""width=device-width,initial-scale=1"">
+<title>MultiCam - Ao Vivo</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0D1B2A;color:#E8E8E8;font-family:Segoe UI,sans-serif;display:flex;flex-direction:column;height:100vh;overflow:hidden}
+header{background:#0A1520;padding:8px 16px;border-bottom:1px solid #1A2A3A;display:flex;align-items:center;gap:10px;flex-shrink:0}
+h1{font-size:14px;font-weight:600}
+#pgm{color:#FF6666;font-size:11px;margin-left:auto}
+#status{font-size:11px;color:#555}
+#cam-bar{background:#060F1A;padding:6px 12px;display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;border-bottom:1px solid #1A2A3A;min-height:36px;align-items:center}
+#cam-bar span{font-size:10px;color:#444}
+.cbtn{background:#0F2035;color:#AAA;border:1px solid #1A2A3A;padding:4px 12px;border-radius:4px;cursor:pointer;font-size:11px;font-family:inherit}
+.cbtn:hover{background:#1A3050;color:#E8E8E8}
+.cbtn.live{background:#880000;color:#fff;border-color:#AA0000}
+.frame{flex:1;display:flex;align-items:center;justify-content:center;background:#050C14;min-height:0}
+img#stream{max-width:100%;max-height:100%;object-fit:contain}
+#ph{text-align:center;opacity:.35;padding:20px}
+#ph p{margin-top:10px;font-size:12px}
+</style></head>
+<body>
+<header>
+  <span style=""width:16px;height:16px;border-radius:50%;background:#1976D2;display:inline-block""></span>
+  <h1>MultiCam Studio</h1>
+  <span id=""pgm"">Nenhuma câmera selecionada</span>
+  <span id=""status"">Conectando...</span>
+</header>
+<div id=""cam-bar""><span>Selecione uma câmera:</span></div>
+<div class=""frame"">
+  <img id=""stream"" src=""/live-stream"" alt="""" style=""display:none"">
+  <div id=""ph"">
+    <svg width=""72"" height=""72"" viewBox=""0 0 24 24"" fill=""#333""><path d=""M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z""/></svg>
+    <p>Selecione uma câmera acima para ir ao vivo</p>
+  </div>
+</div>
+<script>
+var img=document.getElementById('stream');
+var ph=document.getElementById('ph');
+var st=document.getElementById('status');
+var bar=document.getElementById('cam-bar');
 
-    var html = string.Join("\n", new[]
-    {
-        "<!DOCTYPE html><html lang=\"pt-BR\"><head>",
-        "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
-        "<title>MultiCam - Preview ao Vivo</title>",
-        "<style>",
-        "*{margin:0;padding:0;box-sizing:border-box}",
-        "body{background:#0D1B2A;color:#E8E8E8;font-family:Segoe UI,sans-serif;display:flex;flex-direction:column;height:100vh}",
-        "header{background:#0A1520;padding:10px 20px;border-bottom:1px solid #1A2A3A;display:flex;align-items:center;gap:12px}",
-        "h1{font-size:15px;font-weight:600}",
-        "#pgm{color:#FF6666;font-size:11px;margin-left:auto}",
-        "#status{font-size:11px;color:#555}",
-        ".frame{flex:1;display:flex;align-items:center;justify-content:center;background:#050C14}",
-        "img#stream{max-width:100%;max-height:calc(100vh - 48px);object-fit:contain}",
-        "#ph{text-align:center;opacity:.3}",
-        "#ph p{margin-top:12px;font-size:13px}",
-        "</style></head><body>",
-        "<header>",
-        "  <span style=\"width:18px;height:18px;border-radius:50%;background:#1976D2;display:inline-block\"></span>",
-        "  <h1>MultiCam Studio - Preview</h1>",
-        $"  <span id=\"pgm\">{pgmName}</span>",
-        "  <span id=\"status\">Conectando...</span>",
-        "</header>",
-        "<div class=\"frame\">",
-        $"  <img id=\"stream\" src=\"{mjpegUrl}\" alt=\"\" style=\"display:none\">",
-        "  <div id=\"ph\">",
-        "    <svg width=\"80\" height=\"80\" viewBox=\"0 0 24 24\" fill=\"#444\"><path d=\"M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z\"/></svg>",
-        "    <p>Aguardando camera ao vivo...</p>",
-        "    <p style=\"font-size:11px;margin-top:6px;color:#555\">Selecione uma camera no MultiCam Studio</p>",
-        "  </div>",
-        "</div>",
-        "<script>",
-        "var img = document.getElementById('stream');",
-        "var st = document.getElementById('status');",
-        "var ph = document.getElementById('ph');",
-        "img.onload = function(){ st.textContent='Ao vivo'; ph.style.display='none'; img.style.display='block'; };",
-        $"img.onerror = function(){{ setTimeout(function(){{ img.src='{mjpegUrl}?t='+Date.now(); }}, 2000); }};",
-        "setInterval(function(){",
-        "  fetch('/api/devices').then(function(r){ return r.json(); }).then(function(devs){",
-        "    var pgm = devs.find(function(d){ return d.TallyState==='program'; });",
-        "    document.getElementById('pgm').textContent = pgm ? pgm.Name+' no ar' : 'Nenhuma camêra selecionada';",
-        "  }).catch(function(){});",
-        "}, 3000);",
-        "</script>",
-        "</body></html>"
+img.onload=function(){st.textContent='Ao vivo';ph.style.display='none';img.style.display='block';};
+img.onerror=function(){setTimeout(function(){img.src='/live-stream?t='+Date.now();},2000);};
+
+function cut(id,allIds){
+  allIds.forEach(function(did){
+    fetch('/api/tally',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({state:did===id?'program':'inactive',device_id:did})});
+  });
+}
+
+function refresh(){
+  fetch('/api/devices').then(function(r){return r.json();}).then(function(devs){
+    var pgm=devs.find(function(d){return d.TallyState==='program';});
+    document.getElementById('pgm').textContent=pgm?'● '+pgm.Name+' ao vivo':'Nenhuma câmera selecionada';
+    bar.innerHTML='<span style=""font-size:10px;color:#444"">Câmeras:</span>';
+    var ids=devs.map(function(d){return d.Id;});
+    devs.forEach(function(d){
+      var b=document.createElement('button');
+      b.className='cbtn'+(d.TallyState==='program'?' live':'');
+      b.textContent=(d.TallyState==='program'?'🔴 ':'📷 ')+d.Name;
+      b.onclick=function(){cut(d.Id,ids);};
+      bar.appendChild(b);
     });
+    if(devs.length===0) bar.innerHTML+='<span style=""color:#333;font-size:10px"">Nenhuma câmera conectada — abra o app no celular</span>';
+  }).catch(function(){});
+}
+refresh();
+setInterval(refresh,3000);
+</script>
+</body></html>";
     return Results.Content(html, "text/html; charset=utf-8");
 });
 

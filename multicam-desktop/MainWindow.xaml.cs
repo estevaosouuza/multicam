@@ -165,14 +165,26 @@ public partial class MainWindow : Window
             var output = p.StandardError.ReadToEnd();
             p.WaitForExit(5000);
 
-            bool inVideo = false;
+            // FFmpeg 8.x format:  [in#0 @ addr] "Device Name" (video)
+            // FFmpeg <7 format:   [dshow @ addr]  "Device Name"
+            bool inVideoDshow = false;
+            var seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var line in output.Split('\n'))
             {
-                if (line.Contains("DirectShow video devices"))  { inVideo = true;  continue; }
-                if (line.Contains("DirectShow audio devices"))  { inVideo = false; continue; }
-                if (!inVideo) continue;
+                // New format: line ends with (video) or (none) — pick video devices
+                if (line.Contains("(video)") || (line.Contains("(none)") && !line.Contains("(audio)")))
+                {
+                    var m2 = System.Text.RegularExpressions.Regex.Match(line, "\"([^\"]+)\"");
+                    if (m2.Success && seen.Add(m2.Groups[1].Value))
+                        devices.Add(m2.Groups[1].Value);
+                    continue;
+                }
+                // Legacy dshow format
+                if (line.Contains("DirectShow video devices")) { inVideoDshow = true;  continue; }
+                if (line.Contains("DirectShow audio devices")) { inVideoDshow = false; continue; }
+                if (!inVideoDshow) continue;
                 var m = System.Text.RegularExpressions.Regex.Match(line, "\"([^\"]+)\"");
-                if (m.Success && !m.Groups[1].Value.StartsWith("@"))
+                if (m.Success && !m.Groups[1].Value.StartsWith("@") && seen.Add(m.Groups[1].Value))
                     devices.Add(m.Groups[1].Value);
             }
         }
@@ -180,6 +192,7 @@ public partial class MainWindow : Window
 
         Dispatcher.Invoke(() =>
         {
+            var prev = (CbLocalCamIndex.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "";
             CbLocalCamIndex.Items.Clear();
             if (devices.Count == 0)
             {
@@ -190,8 +203,21 @@ public partial class MainWindow : Window
                 foreach (var d in devices)
                     CbLocalCamIndex.Items.Add(new ComboBoxItem { Content = d });
             }
-            CbLocalCamIndex.SelectedIndex = 0;
+            // Restore previous selection if still available
+            var match = CbLocalCamIndex.Items.Cast<ComboBoxItem>()
+                .FirstOrDefault(i => i.Content?.ToString() == prev);
+            CbLocalCamIndex.SelectedItem = match ?? CbLocalCamIndex.Items[0];
         });
+    }
+
+    internal void RefreshWebcams()
+    {
+        Dispatcher.Invoke(() =>
+        {
+            CbLocalCamIndex.Items.Clear();
+            CbLocalCamIndex.Items.Add(new ComboBoxItem { Content = "Detectando..." });
+        });
+        _ = Task.Run(EnumerateWebcams);
     }
 
     // ── Server auto-launch ───────────────────────────────────────────────────
@@ -455,26 +481,33 @@ public partial class MainWindow : Window
 
         var img   = GetTileImage(idx);
         var empty = GetTileEmpty(idx);
+        var url   = $"{ServerUrl}/preview/{Uri.EscapeDataString(deviceId)}/stream";
 
-        var url = $"{ServerUrl}/preview/{Uri.EscapeDataString(deviceId)}/stream";
+        // Watchdog: if no JPEG frame arrives in 12s, cancel and let UpdateTile retry
+        bool firstFrame = false;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(12_000);
+            if (!firstFrame && !cts.IsCancellationRequested)
+            {
+                cts.Cancel();
+            }
+        });
 
         try
         {
             using var httpClient = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
             using var response   = await httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token);
 
-            if (!response.IsSuccessStatusCode) return;
-
-            var contentType = response.Content.Headers.ContentType?.ToString() ?? "";
-            // Parse boundary from Content-Type: multipart/x-mixed-replace; boundary=multicam
-            string boundary = "multicam";
-            var bIdx = contentType.IndexOf("boundary=", StringComparison.OrdinalIgnoreCase);
-            if (bIdx >= 0) boundary = contentType[(bIdx + 9)..].Trim();
-
-            var boundaryBytes = Encoding.ASCII.GetBytes("--" + boundary);
+            if (!response.IsSuccessStatusCode)
+            {
+                // 404 = device not connected yet; retry after a delay
+                await Task.Delay(3000, cts.Token);
+                return;
+            }
 
             await using var stream = await response.Content.ReadAsStreamAsync(cts.Token);
-            var carry = new MemoryStream();
+            var carry   = new MemoryStream();
             var readBuf = new byte[1 << 16];
 
             while (!cts.Token.IsCancellationRequested)
@@ -489,18 +522,15 @@ public partial class MainWindow : Window
 
                 while (pos < data.Length - 1)
                 {
-                    // Find JPEG SOI marker 0xFF 0xD8
                     if (!(data[pos] == 0xFF && data[pos + 1] == 0xD8)) { pos++; continue; }
-                    int jStart = pos;
-                    int jEnd   = -1;
+                    int jStart = pos, jEnd = -1;
                     for (int k = jStart + 2; k < data.Length - 1; k++)
                         if (data[k] == 0xFF && data[k + 1] == 0xD9) { jEnd = k + 1; break; }
                     if (jEnd < 0) break;
 
+                    firstFrame = true;
                     var frame = data[jStart..(jEnd + 1)];
                     await DisplayTileFrame(idx, frame, cts.Token);
-
-                    // Show image, hide placeholder
                     _ = Dispatcher.InvokeAsync(() =>
                     {
                         img.Visibility   = Visibility.Visible;
@@ -518,10 +548,14 @@ public partial class MainWindow : Window
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            _ = Dispatcher.InvokeAsync(() => TbStatus.Text = $"MJPEG tile {idx}: {ex.Message}");
+            _ = Dispatcher.InvokeAsync(() => TbStatus.Text = $"Tile {idx}: {ex.Message.Split('\n')[0]}");
         }
         finally
         {
+            // Clear CTS so UpdateTile can restart on next WebSocket update
+            if (_tileMjpegCts[idx] == cts)
+                _tileMjpegCts[idx] = null;
+            cts.Dispose();
             _ = Dispatcher.InvokeAsync(() =>
             {
                 img.Visibility   = Visibility.Collapsed;
