@@ -29,6 +29,10 @@ int AllocPreviewPort() { lock (previewPortLock) { return nextPreviewPort++; } }
 
 InitializeDatabase(recordingsDb);
 
+// ─── Resolve FFmpeg path (reads registry PATH — works even if process PATH is stale) ──
+var ffmpegExe = FindFfmpegExe();
+Console.WriteLine($"FFmpeg: {ffmpegExe}");
+
 void InitializeDatabase(string dbPath)
 {
     using var cn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath}");
@@ -586,10 +590,10 @@ app.MapGet("/live-stream", async (HttpContext ctx) =>
 
     using var proc = new Process
     {
-        StartInfo = new ProcessStartInfo("ffmpeg",
+        StartInfo = new ProcessStartInfo(ffmpegExe,
             $"-y -fflags +discardcorrupt+nobuffer -flags low_delay " +
             $"-protocol_whitelist file,udp,rtp " +
-            $"-analyzeduration 0 -probesize 32 " +
+            $"-analyzeduration 3000000 -probesize 500000 " +
             $"-i \"{sdpPath}\" " +
             $"-vf fps=8,scale=640:360 -c:v mjpeg -q:v 8 -an -f image2pipe -")
         {
@@ -1011,7 +1015,7 @@ void StartDeviceMjpeg(DeviceInfo dev)
             "a=rtpmap:96 H264/90000\r\n" +
             "a=fmtp:96 packetization-mode=1\r\n");
 
-        var psi = new ProcessStartInfo("ffmpeg",
+        var psi = new ProcessStartInfo(ffmpegExe,
             $"-y -fflags +discardcorrupt+nobuffer -flags low_delay " +
             $"-protocol_whitelist file,udp,rtp " +
             $"-analyzeduration 3000000 -probesize 500000 " +
@@ -1116,7 +1120,7 @@ IResult StartRecording(JsonElement root)
             ffmpegArgs = $"-y -i udp://0.0.0.0:{port} -c copy -fflags +genpts {filename}";
         }
 
-        var psi = new ProcessStartInfo("ffmpeg", ffmpegArgs) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        var psi = new ProcessStartInfo(ffmpegExe, ffmpegArgs) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
         var p = Process.Start(psi)!;
         p.EnableRaisingEvents = true;
         p.Exited += (_, _) =>
@@ -1172,6 +1176,48 @@ IResult StopRecording(JsonElement root)
         return Results.Ok(new { stopped = true });
     }
     catch (Exception ex) { return Results.BadRequest(new { error = ex.Message }); }
+}
+
+// ─── FFmpeg resolver ──────────────────────────────────────────────────────────
+string FindFfmpegExe()
+{
+    // 1. Read PATH from registry so this works even if the current process PATH is stale
+    try
+    {
+        var m = Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine) ?? "";
+        var u = Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User) ?? "";
+        foreach (var dir in (m + ";" + u).Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var exe = Path.Combine(dir.Trim(), "ffmpeg.exe");
+            if (File.Exists(exe)) return exe;
+        }
+    }
+    catch { }
+
+    // 2. WinGet packages directory
+    var local  = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    var winget = Path.Combine(local, "Microsoft", "WinGet", "Packages");
+    if (Directory.Exists(winget))
+    {
+        try
+        {
+            var hits = Directory.GetFiles(winget, "ffmpeg.exe", SearchOption.AllDirectories);
+            if (hits.Length > 0) return hits[0];
+        }
+        catch { }
+    }
+
+    // 3. Common manual install paths
+    string[] known = {
+        @"C:\ProgramData\chocolatey\bin\ffmpeg.exe",
+        @"C:\ffmpeg\bin\ffmpeg.exe",
+        @"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+        @"C:\Tools\ffmpeg\bin\ffmpeg.exe",
+    };
+    foreach (var p in known) if (File.Exists(p)) return p;
+
+    Console.WriteLine("⚠ FFmpeg not found — install with: winget install Gyan.FFmpeg");
+    return "ffmpeg";
 }
 
 // ─── Models ──────────────────────────────────────────────────────────────────

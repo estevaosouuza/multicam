@@ -36,6 +36,44 @@ public partial class MainWindow : Window
     private string? _sessionId;
     private Process? _serverProc;
 
+    // ── FFmpeg path (reads registry PATH — works even if process PATH is stale) ─
+    private static readonly string _ffmpegExe = FindFfmpegExe();
+
+    private static string FindFfmpegExe()
+    {
+        try
+        {
+            var m = Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine) ?? "";
+            var u = Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User) ?? "";
+            foreach (var dir in (m + ";" + u).Split(';', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var exe = System.IO.Path.Combine(dir.Trim(), "ffmpeg.exe");
+                if (System.IO.File.Exists(exe)) return exe;
+            }
+        }
+        catch { }
+
+        var local  = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var winget = System.IO.Path.Combine(local, "Microsoft", "WinGet", "Packages");
+        if (System.IO.Directory.Exists(winget))
+        {
+            try
+            {
+                var hits = System.IO.Directory.GetFiles(winget, "ffmpeg.exe", System.IO.SearchOption.AllDirectories);
+                if (hits.Length > 0) return hits[0];
+            }
+            catch { }
+        }
+
+        string[] known = {
+            @"C:\ProgramData\chocolatey\bin\ffmpeg.exe",
+            @"C:\ffmpeg\bin\ffmpeg.exe",
+            @"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+        };
+        foreach (var p in known) if (System.IO.File.Exists(p)) return p;
+        return "ffmpeg";
+    }
+
     // ── VLC (only for local cam preview window — tiles use MJPEG) ───────────
     private static LibVLC? _libVLC;
     private VlcMediaPlayer? _localCamPlayer;
@@ -117,7 +155,7 @@ public partial class MainWindow : Window
         var devices = new List<string>();
         try
         {
-            var psi = new ProcessStartInfo("ffmpeg", "-list_devices true -f dshow -i dummy")
+            var psi = new ProcessStartInfo(_ffmpegExe, "-list_devices true -f dshow -i dummy")
             {
                 RedirectStandardError = true,
                 UseShellExecute  = false,
@@ -686,7 +724,7 @@ public partial class MainWindow : Window
                          $"-c:v libx264 -preset ultrafast -tune zerolatency " +
                          $"-b:v 2000k -maxrate 2000k -bufsize 4000k -g 30 -pix_fmt yuv420p -an " +
                          $"-f tee \"[f=rtp]rtp://127.0.0.1:7000|[f=rtp]rtp://127.0.0.1:{LivePreviewPort}\"";
-            var psi = new ProcessStartInfo("ffmpeg", ffArgs)
+            var psi = new ProcessStartInfo(_ffmpegExe, ffArgs)
             {
                 UseShellExecute      = false,
                 CreateNoWindow       = true,
