@@ -1,7 +1,6 @@
 <Window x:Class="MultiCamDesktop.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:vlc="clr-namespace:LibVLCSharp.WPF;assembly=LibVLCSharp.WPF"
         Title="MultiCam Studio"
         Width="1200" Height="760"
         MinWidth="900" MinHeight="560"
@@ -136,7 +135,8 @@
                                 <TextBlock Text="Aguardando câmera..." Foreground="#666"
                                            FontSize="11" HorizontalAlignment="Center" Margin="0,8,0,0"/>
                             </StackPanel>
-                            <vlc:VideoView x:Name="VlcView0" Visibility="Collapsed" Background="Black"/>
+                            <Image x:Name="ImgTile0" Visibility="Collapsed" Stretch="UniformToFill"
+                                   RenderOptions.BitmapScalingMode="LowQuality"/>
                             <!-- Label "PROGRAMA" quando ativa -->
                             <Border x:Name="Tile0PgmBadge" Background="#CC0000" Padding="6,2"
                                     HorizontalAlignment="Left" VerticalAlignment="Top"
@@ -179,7 +179,8 @@
                                 <TextBlock Text="Aguardando câmera..." Foreground="#666"
                                            FontSize="11" HorizontalAlignment="Center" Margin="0,8,0,0"/>
                             </StackPanel>
-                            <vlc:VideoView x:Name="VlcView1" Visibility="Collapsed" Background="Black"/>
+                            <Image x:Name="ImgTile1" Visibility="Collapsed" Stretch="UniformToFill"
+                                   RenderOptions.BitmapScalingMode="LowQuality"/>
                             <Border x:Name="Tile1PgmBadge" Background="#CC0000" Padding="6,2"
                                     HorizontalAlignment="Left" VerticalAlignment="Top"
                                     Margin="6" CornerRadius="3" Visibility="Collapsed">
@@ -221,7 +222,8 @@
                                 <TextBlock Text="Aguardando câmera..." Foreground="#666"
                                            FontSize="11" HorizontalAlignment="Center" Margin="0,8,0,0"/>
                             </StackPanel>
-                            <vlc:VideoView x:Name="VlcView2" Visibility="Collapsed" Background="Black"/>
+                            <Image x:Name="ImgTile2" Visibility="Collapsed" Stretch="UniformToFill"
+                                   RenderOptions.BitmapScalingMode="LowQuality"/>
                             <Border x:Name="Tile2PgmBadge" Background="#CC0000" Padding="6,2"
                                     HorizontalAlignment="Left" VerticalAlignment="Top"
                                     Margin="6" CornerRadius="3" Visibility="Collapsed">
@@ -263,7 +265,8 @@
                                 <TextBlock Text="Aguardando câmera..." Foreground="#666"
                                            FontSize="11" HorizontalAlignment="Center" Margin="0,8,0,0"/>
                             </StackPanel>
-                            <vlc:VideoView x:Name="VlcView3" Visibility="Collapsed" Background="Black"/>
+                            <Image x:Name="ImgTile3" Visibility="Collapsed" Stretch="UniformToFill"
+                                   RenderOptions.BitmapScalingMode="LowQuality"/>
                             <Border x:Name="Tile3PgmBadge" Background="#CC0000" Padding="6,2"
                                     HorizontalAlignment="Left" VerticalAlignment="Top"
                                     Margin="6" CornerRadius="3" Visibility="Collapsed">

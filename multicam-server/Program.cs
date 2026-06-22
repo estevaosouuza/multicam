@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Hosting;
@@ -192,8 +193,9 @@ _ = Task.Run(async () =>
                         var capturedDevice = device;
                         _ = Task.Run(async () =>
                         {
-                            var relayEP   = new IPEndPoint(IPAddress.Loopback, capturedDevice.RelayPort);
-                            var programEP = new IPEndPoint(IPAddress.Loopback, ProgramPort);
+                            var relayEP    = new IPEndPoint(IPAddress.Loopback, capturedDevice.RelayPort);
+                            var mjpegEP    = new IPEndPoint(IPAddress.Loopback, capturedDevice.MjpegRelayPort);
+                            var programEP  = new IPEndPoint(IPAddress.Loopback, ProgramPort);
                             var relaySocket = new UdpClient();
                             try
                             {
@@ -204,6 +206,9 @@ _ = Task.Run(async () =>
                                     capturedDevice.LastSeen = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                                     // Relay individual (para preview no dashboard)
                                     try { await relaySocket.SendAsync(r.Buffer, r.Buffer.Length, relayEP); }
+                                    catch { }
+                                    // MJPEG relay: sempre envia para a porta MJPEG do device
+                                    try { await relaySocket.SendAsync(r.Buffer, r.Buffer.Length, mjpegEP); }
                                     catch { }
                                     // Relay de programa: OBS (7000) e browser preview (7001) — portas separadas
                                     if (capturedDevice.TallyState == "program")
@@ -227,6 +232,9 @@ _ = Task.Run(async () =>
 
                     // Auto clock-sync in background
                     _ = Task.Run(async () => await StartClockSync(device));
+
+                    // Start MJPEG relay for desktop tiles
+                    StartDeviceMjpeg(device);
                 }
                 else
                 {
@@ -362,6 +370,8 @@ _ = Task.Run(async () =>
                     removed.PreviewActive = false;
                     removed.PreviewSocket?.Close();
                     removed.PreviewSocket = null;
+                    try { removed.MjpegFfmpegProc?.Kill(true); } catch { }
+                    removed.MjpegFfmpegProc = null;
                     Console.WriteLine($"[timeout] {removed.Name} ({removed.Id}) removed — no heartbeat for 30s");
                     LogEvent(removed.Id, "disconnect", "timeout");
                     await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "device_removed", device_id = removed.Id }));
@@ -821,6 +831,59 @@ app.Map("/ws/control", async (HttpContext context) =>
     Console.WriteLine($"[ws] client disconnected ({wsClients.Count} remaining)");
 });
 
+// ── MJPEG stream por device (tiles do desktop) ──
+app.MapGet("/preview/{id}/stream", async (string id, HttpContext ctx) =>
+{
+    if (!devices.TryGetValue(id, out var dev))
+    {
+        ctx.Response.StatusCode = 404;
+        return;
+    }
+
+    const string Boundary = "multicam";
+    ctx.Response.ContentType = $"multipart/x-mixed-replace; boundary={Boundary}";
+
+    var channel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(4)
+    {
+        FullMode = BoundedChannelFullMode.DropOldest
+    });
+
+    lock (dev.JpegSubscriberLock)
+        dev.JpegSubscribers.Add(channel.Writer);
+
+    var partHeader = Encoding.ASCII.GetBytes($"--{Boundary}\r\nContent-Type: image/jpeg\r\n\r\n");
+    var partFooter = Encoding.ASCII.GetBytes("\r\n");
+
+    try
+    {
+        // Send latest frame immediately if available
+        var latest = dev.LatestJpegFrame;
+        if (latest != null)
+        {
+            await ctx.Response.Body.WriteAsync(partHeader, ctx.RequestAborted);
+            await ctx.Response.Body.WriteAsync(latest, ctx.RequestAborted);
+            await ctx.Response.Body.WriteAsync(partFooter, ctx.RequestAborted);
+            await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+        }
+
+        await foreach (var frame in channel.Reader.ReadAllAsync(ctx.RequestAborted))
+        {
+            await ctx.Response.Body.WriteAsync(partHeader, ctx.RequestAborted);
+            await ctx.Response.Body.WriteAsync(frame, ctx.RequestAborted);
+            await ctx.Response.Body.WriteAsync(partFooter, ctx.RequestAborted);
+            await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+        }
+    }
+    catch (OperationCanceledException) { }
+    catch (Exception ex) { Console.WriteLine($"[preview/stream] {id}: {ex.Message}"); }
+    finally
+    {
+        lock (dev.JpegSubscriberLock)
+            dev.JpegSubscribers.Remove(channel.Writer);
+        channel.Writer.TryComplete();
+    }
+});
+
 _ = app.RunAsync();
 Console.WriteLine("HTTP/WebSocket server on http://0.0.0.0:8080");
 Console.WriteLine("Endpoints: GET /api/devices, /api/sessions, /api/recordings, /api/health, /api/events");
@@ -928,6 +991,106 @@ while (true)
     }
 }
 
+// ─── MJPEG relay per device ───────────────────────────────────────────────────
+void StartDeviceMjpeg(DeviceInfo dev)
+{
+    _ = Task.Run(async () =>
+    {
+        // Small delay to let the preview stream establish first
+        await Task.Delay(2000);
+        if (!dev.PreviewActive) return;
+
+        var sdpPath = Path.Combine(Path.GetTempPath(), $"multicam_mjpeg_{dev.Id}.sdp");
+        File.WriteAllText(sdpPath,
+            "v=0\r\n" +
+            "o=- 0 0 IN IP4 127.0.0.1\r\n" +
+            $"s=MultiCam MJPEG {dev.Name}\r\n" +
+            "c=IN IP4 127.0.0.1\r\n" +
+            "t=0 0\r\n" +
+            $"m=video {dev.MjpegRelayPort} RTP/AVP 96\r\n" +
+            "a=rtpmap:96 H264/90000\r\n" +
+            "a=fmtp:96 packetization-mode=1\r\n");
+
+        var psi = new ProcessStartInfo("ffmpeg",
+            $"-y -fflags +discardcorrupt+nobuffer -flags low_delay " +
+            $"-protocol_whitelist file,udp,rtp " +
+            $"-analyzeduration 3000000 -probesize 500000 " +
+            $"-i \"{sdpPath}\" " +
+            $"-vf fps=5,scale=640:360 -c:v mjpeg -q:v 8 -an -f image2pipe -")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError  = true,
+            UseShellExecute  = false,
+            CreateNoWindow   = true
+        };
+
+        Process? proc = null;
+        try { proc = Process.Start(psi); }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[mjpeg] {dev.Name}: failed to start FFmpeg: {ex.Message}");
+            return;
+        }
+
+        if (proc == null) return;
+        dev.MjpegFfmpegProc = proc;
+        Console.WriteLine($"[mjpeg] {dev.Name}: FFmpeg started (port {dev.MjpegRelayPort} → MJPEG)");
+
+        var readBuf = new byte[1 << 16];
+        var carry   = new MemoryStream();
+
+        try
+        {
+            var stream = proc.StandardOutput.BaseStream;
+            while (dev.PreviewActive && !proc.HasExited)
+            {
+                int n = await stream.ReadAsync(readBuf);
+                if (n == 0) break;
+                carry.Write(readBuf, 0, n);
+
+                var data     = carry.ToArray();
+                int consumed = 0;
+                int pos      = 0;
+
+                while (pos < data.Length - 1)
+                {
+                    if (!(data[pos] == 0xFF && data[pos + 1] == 0xD8)) { pos++; continue; }
+                    int jStart = pos;
+                    int jEnd   = -1;
+                    for (int k = jStart + 2; k < data.Length - 1; k++)
+                        if (data[k] == 0xFF && data[k + 1] == 0xD9) { jEnd = k + 1; break; }
+                    if (jEnd < 0) break;
+
+                    var frame = data[jStart..(jEnd + 1)];
+                    dev.LatestJpegFrame = frame;
+
+                    lock (dev.JpegSubscriberLock)
+                    {
+                        foreach (var writer in dev.JpegSubscribers)
+                            writer.TryWrite(frame);
+                    }
+
+                    consumed = jEnd + 1;
+                    pos      = consumed;
+                }
+
+                carry = new MemoryStream();
+                if (consumed < data.Length) carry.Write(data, consumed, data.Length - consumed);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[mjpeg] {dev.Name}: {ex.Message}");
+        }
+        finally
+        {
+            try { proc.Kill(true); } catch { }
+            if (dev.MjpegFfmpegProc == proc) dev.MjpegFfmpegProc = null;
+            Console.WriteLine($"[mjpeg] {dev.Name}: FFmpeg stopped");
+        }
+    });
+}
+
 // ─── Recording helpers ────────────────────────────────────────────────────────
 IResult StartRecording(JsonElement root)
 {
@@ -1026,6 +1189,7 @@ class DeviceInfo
     public List<double> Offsets { get; } = new();
     public int PreviewPort { get; set; }
     public int RelayPort => PreviewPort + 1000;
+    public int MjpegRelayPort => PreviewPort + 2000;
     public bool PreviewActive { get; set; }
     public UdpClient? PreviewSocket { get; set; }
     public string TallyState { get; set; } = "inactive";
@@ -1041,6 +1205,11 @@ class DeviceInfo
     public string PreviewStatus { get; set; } = "";
     public string PreviewError { get; set; } = "";
     public long LastPreviewRequestTs { get; set; }
+    // MJPEG relay (per-device FFmpeg → JPEG frames → HTTP multipart)
+    public Process? MjpegFfmpegProc { get; set; }
+    public byte[]? LatestJpegFrame { get; set; }
+    public List<ChannelWriter<byte[]>> JpegSubscribers { get; } = new();
+    public object JpegSubscriberLock { get; } = new();
 }
 
 record SessionInfo(string Id, string Token, long StartedAt);

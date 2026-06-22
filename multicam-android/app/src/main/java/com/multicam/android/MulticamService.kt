@@ -74,6 +74,8 @@ class MulticamService : LifecycleService() {
 
     private val scope = CoroutineScope(Dispatchers.IO + Job())
 
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
+
     private lateinit var deviceId: String
     private lateinit var deviceName: String
 
@@ -165,6 +167,10 @@ class MulticamService : LifecycleService() {
         // MIUI enforces this even on API 29-33; without it camera is killed in background.
         startForeground(1, buildNotification("Iniciando..."), ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
 
+        val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "multicam:streaming")
+        wakeLock?.acquire()
+
         running = true
         startNetworking()
         Log.i(TAG, "MulticamService started — deviceId=$deviceId")
@@ -175,6 +181,8 @@ class MulticamService : LifecycleService() {
         running = false
         previewEncoderRunning = false
         programEncoderRunning = false
+        wakeLock?.release()
+        wakeLock = null
         Log.i(TAG, "MulticamService destroyed")
     }
 

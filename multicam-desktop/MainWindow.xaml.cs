@@ -1,6 +1,7 @@
 using LibVLCSharp.Shared;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Net.Http;
 using System.Net.WebSockets;
 using System.Text;
@@ -9,6 +10,7 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using VlcMediaPlayer = LibVLCSharp.Shared.MediaPlayer;
@@ -34,14 +36,15 @@ public partial class MainWindow : Window
     private string? _sessionId;
     private Process? _serverProc;
 
-    // ── VLC ──────────────────────────────────────────────────────────────────
+    // ── VLC (only for local cam preview window — tiles use MJPEG) ───────────
     private static LibVLC? _libVLC;
-    private readonly VlcMediaPlayer[] _players = new VlcMediaPlayer[4];
     private VlcMediaPlayer? _localCamPlayer;
     private Window? _localCamWindow;
-    private readonly string?[] _tileDeviceId = new string?[4];
-    private readonly int[]     _tileRelayPort = new int[4];   // track active relay port per tile
-    private const int LivePreviewPort = 7001;  // browser /live-stream — kept separate from OBS port 7000
+    private const int LivePreviewPort = 7001;
+
+    // ── MJPEG tile state ─────────────────────────────────────────────────────
+    private readonly CancellationTokenSource?[] _tileMjpegCts   = new CancellationTokenSource?[4];
+    private readonly string?[]                  _tileMjpegDevice = new string?[4];
 
     // ── PC Webcam program output ─────────────────────────────────────────────
     private Process? _localCamProgramProc;
@@ -90,7 +93,7 @@ public partial class MainWindow : Window
         _wsCts.Cancel();
         _timerClock.Stop();
         StopLocalCamProgram();
-        foreach (var p in _players) { try { p?.Stop(); p?.Dispose(); } catch { } }
+        for (int i = 0; i < 4; i++) StopTileMjpeg(i);
         try { _localCamPlayer?.Stop(); _localCamPlayer?.Dispose(); } catch { }
         try { _libVLC?.Dispose(); } catch { }
     }
@@ -100,16 +103,8 @@ public partial class MainWindow : Window
         try
         {
             _libVLC = new LibVLC("--no-osd", "--no-video-title-show", "--quiet");
-            for (int i = 0; i < 4; i++)
-                _players[i] = new VlcMediaPlayer(_libVLC);
-
             _localCamPlayer = new VlcMediaPlayer(_libVLC);
-
-            VlcView0.MediaPlayer = _players[0];
-            VlcView1.MediaPlayer = _players[1];
-            VlcView2.MediaPlayer = _players[2];
-            VlcView3.MediaPlayer = _players[3];
-            // Browser preview is handled server-side via /live-stream (FFmpeg) — no VLC port 7000 binding here
+            // Tiles now use MJPEG via Image controls — no VLC players for tiles
         }
         catch (Exception ex)
         {
@@ -138,7 +133,6 @@ public partial class MainWindow : Window
                 if (line.Contains("DirectShow video devices"))  { inVideo = true;  continue; }
                 if (line.Contains("DirectShow audio devices"))  { inVideo = false; continue; }
                 if (!inVideo) continue;
-                // Line looks like: [dshow @ ...] "Device Name"
                 var m = System.Text.RegularExpressions.Regex.Match(line, "\"([^\"]+)\"");
                 if (m.Success && !m.Groups[1].Value.StartsWith("@"))
                     devices.Add(m.Groups[1].Value);
@@ -310,7 +304,7 @@ public partial class MainWindow : Window
     private void RemoveDevice(string id)
     {
         for (int i = 0; i < 4; i++)
-            if (_tileDeviceId[i] == id) StopTileVideo(i);
+            if (_tileMjpegDevice[i] == id) StopTileMjpeg(i);
         _devices.Remove(id);
         RefreshTiles();
         RefreshSidebar();
@@ -325,7 +319,6 @@ public partial class MainWindow : Window
 
         TbDevCount.Text = $"{_devices.Count} câmera{(_devices.Count != 1 ? "s" : "")}";
 
-        // Update program cam label
         var pgmDev = _devices.Values.FirstOrDefault(d => d.TallyState == "program");
         TbProgramCam.Text = pgmDev != null
             ? $"● No ar: {pgmDev.Name}"
@@ -337,19 +330,18 @@ public partial class MainWindow : Window
 
     private void UpdateTile(int idx, DeviceModel? dev)
     {
-        var (border, empty, vlcView, name, detail, tallyDot, pkts, pgmBadge) = idx switch
-        {
-            0 => (Tile0Border, Tile0Empty, VlcView0, Tile0Name, Tile0Detail, Tile0Tally, Tile0Pkts, Tile0PgmBadge),
-            1 => (Tile1Border, Tile1Empty, VlcView1, Tile1Name, Tile1Detail, Tile1Tally, Tile1Pkts, Tile1PgmBadge),
-            2 => (Tile2Border, Tile2Empty, VlcView2, Tile2Name, Tile2Detail, Tile2Tally, Tile2Pkts, Tile2PgmBadge),
-            _ => (Tile3Border, Tile3Empty, VlcView3, Tile3Name, Tile3Detail, Tile3Tally, Tile3Pkts, Tile3PgmBadge),
-        };
+        var border   = idx switch { 0 => Tile0Border, 1 => Tile1Border, 2 => Tile2Border, _ => Tile3Border };
+        var name     = idx switch { 0 => Tile0Name,   1 => Tile1Name,   2 => Tile2Name,   _ => Tile3Name };
+        var detail   = idx switch { 0 => Tile0Detail, 1 => Tile1Detail, 2 => Tile2Detail, _ => Tile3Detail };
+        var tallyDot = idx switch { 0 => Tile0Tally,  1 => Tile1Tally,  2 => Tile2Tally,  _ => Tile3Tally };
+        var pkts     = idx switch { 0 => Tile0Pkts,   1 => Tile1Pkts,   2 => Tile2Pkts,   _ => Tile3Pkts };
+        var pgmBadge = idx switch { 0 => Tile0PgmBadge, 1 => Tile1PgmBadge, 2 => Tile2PgmBadge, _ => Tile3PgmBadge };
 
         if (dev == null)
         {
-            _tileDeviceId[idx] = null;
+            _tileMjpegDevice[idx] = null;
             border.BorderBrush   = new SolidColorBrush(Color.FromRgb(0x1A, 0x2A, 0x3A));
-            StopTileVideo(idx);
+            StopTileMjpeg(idx);
             name.Text            = $"CAM {idx + 1}";
             detail.Text          = "Aguardando...";
             tallyDot.Fill        = new SolidColorBrush(Color.FromRgb(0x22, 0x22, 0x22));
@@ -358,21 +350,21 @@ public partial class MainWindow : Window
             return;
         }
 
-        _tileDeviceId[idx] = dev.Id;
+        _tileMjpegDevice[idx] = dev.Id;
 
-        // Start/stop VLC based on streaming state; restart if relay port changed after server restart
+        // Start/stop MJPEG stream based on streaming state
         var isStreaming = dev.PreviewStatus is "streaming" or "camera_streaming";
-        if (isStreaming && dev.RelayPort > 0 && _libVLC != null)
+        if (isStreaming && dev.Id != null)
         {
-            if (!_players[idx].IsPlaying || _tileRelayPort[idx] != dev.RelayPort)
+            if (_tileMjpegDevice[idx] != dev.Id || _tileMjpegCts[idx] == null)
             {
-                StopTileVideo(idx);
-                StartTileVideo(idx, dev.RelayPort);
+                StopTileMjpeg(idx);
+                _ = StartTileMjpegAsync(idx, dev.Id);
             }
         }
-        else if (!isStreaming && _players[idx].IsPlaying && _tileDeviceId[idx] == dev.Id)
+        else if (!isStreaming)
         {
-            StopTileVideo(idx);
+            StopTileMjpeg(idx);
         }
 
         name.Text   = dev.Name;
@@ -401,61 +393,144 @@ public partial class MainWindow : Window
         _                  => dev.PreviewStatus
     };
 
-    private void StartTileVideo(int idx, int relayPort)
+    // ── MJPEG tile methods ────────────────────────────────────────────────────
+    private void StopTileMjpeg(int idx)
     {
-        if (_libVLC == null) return;
+        _tileMjpegCts[idx]?.Cancel();
+        _tileMjpegCts[idx] = null;
+        _tileMjpegDevice[idx] = null;
+        var img   = GetTileImage(idx);
+        var empty = GetTileEmpty(idx);
+        Dispatcher.InvokeAsync(() =>
+        {
+            img.Visibility   = Visibility.Collapsed;
+            img.Source       = null;
+            empty.Visibility = Visibility.Visible;
+        });
+    }
+
+    private async Task StartTileMjpegAsync(int idx, string deviceId)
+    {
+        var cts = new CancellationTokenSource();
+        _tileMjpegCts[idx]    = cts;
+        _tileMjpegDevice[idx] = deviceId;
+
+        var img   = GetTileImage(idx);
+        var empty = GetTileEmpty(idx);
+
+        var url = $"{ServerUrl}/preview/{Uri.EscapeDataString(deviceId)}/stream";
+
         try
         {
-            // VLC precisa de SDP para saber que o stream é H.264/RTP (PT=96).
-            // udp:// sem SDP não decodifica corretamente.
-            var sdp =
-                "v=0\r\n" +
-                "o=- 0 0 IN IP4 127.0.0.1\r\n" +
-                "s=MultiCam\r\n" +
-                "c=IN IP4 127.0.0.1\r\n" +
-                "t=0 0\r\n" +
-                $"m=video {relayPort} RTP/AVP 96\r\n" +
-                "a=rtpmap:96 H264/90000\r\n" +
-                "a=fmtp:96 packetization-mode=1\r\n";
-            var sdpPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"multicam_tile{idx}.sdp");
-            System.IO.File.WriteAllText(sdpPath, sdp);
+            using var httpClient = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+            using var response   = await httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token);
 
-            var player = _players[idx];
-            var media  = new Media(_libVLC, sdpPath, FromType.FromPath);
-            media.AddOption(":network-caching=500");
-            media.AddOption(":live-caching=500");
-            media.AddOption(":clock-jitter=100");
-            media.AddOption(":clock-synchro=0");
-            player.Media = media;
-            player.Play();
-            _tileRelayPort[idx] = relayPort;
+            if (!response.IsSuccessStatusCode) return;
 
-            var (_, empty, vlcView, _, _, _, _, _) = GetTileControls(idx);
-            vlcView.Visibility = Visibility.Visible;
-            empty.Visibility   = Visibility.Collapsed;
+            var contentType = response.Content.Headers.ContentType?.ToString() ?? "";
+            // Parse boundary from Content-Type: multipart/x-mixed-replace; boundary=multicam
+            string boundary = "multicam";
+            var bIdx = contentType.IndexOf("boundary=", StringComparison.OrdinalIgnoreCase);
+            if (bIdx >= 0) boundary = contentType[(bIdx + 9)..].Trim();
+
+            var boundaryBytes = Encoding.ASCII.GetBytes("--" + boundary);
+
+            await using var stream = await response.Content.ReadAsStreamAsync(cts.Token);
+            var carry = new MemoryStream();
+            var readBuf = new byte[1 << 16];
+
+            while (!cts.Token.IsCancellationRequested)
+            {
+                int n = await stream.ReadAsync(readBuf, cts.Token);
+                if (n == 0) break;
+                carry.Write(readBuf, 0, n);
+
+                var data     = carry.ToArray();
+                int consumed = 0;
+                int pos      = 0;
+
+                while (pos < data.Length - 1)
+                {
+                    // Find JPEG SOI marker 0xFF 0xD8
+                    if (!(data[pos] == 0xFF && data[pos + 1] == 0xD8)) { pos++; continue; }
+                    int jStart = pos;
+                    int jEnd   = -1;
+                    for (int k = jStart + 2; k < data.Length - 1; k++)
+                        if (data[k] == 0xFF && data[k + 1] == 0xD9) { jEnd = k + 1; break; }
+                    if (jEnd < 0) break;
+
+                    var frame = data[jStart..(jEnd + 1)];
+                    await DisplayTileFrame(idx, frame, cts.Token);
+
+                    // Show image, hide placeholder
+                    _ = Dispatcher.InvokeAsync(() =>
+                    {
+                        img.Visibility   = Visibility.Visible;
+                        empty.Visibility = Visibility.Collapsed;
+                    });
+
+                    consumed = jEnd + 1;
+                    pos      = consumed;
+                }
+
+                carry = new MemoryStream();
+                if (consumed < data.Length) carry.Write(data, consumed, data.Length - consumed);
+            }
         }
-        catch { }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            _ = Dispatcher.InvokeAsync(() => TbStatus.Text = $"MJPEG tile {idx}: {ex.Message}");
+        }
+        finally
+        {
+            _ = Dispatcher.InvokeAsync(() =>
+            {
+                img.Visibility   = Visibility.Collapsed;
+                img.Source       = null;
+                empty.Visibility = Visibility.Visible;
+            });
+        }
     }
 
-    private void StopTileVideo(int idx)
+    private async Task DisplayTileFrame(int idx, byte[] jpeg, CancellationToken ct)
     {
-        try { _players[idx]?.Stop(); } catch { }
-        _tileRelayPort[idx] = 0;
-        var (_, empty, vlcView, _, _, _, _, _) = GetTileControls(idx);
-        vlcView.Visibility = Visibility.Collapsed;
-        empty.Visibility   = Visibility.Visible;
+        if (ct.IsCancellationRequested) return;
+        await Dispatcher.InvokeAsync(() =>
+        {
+            try
+            {
+                var img = GetTileImage(idx);
+                var bmp = new BitmapImage();
+                bmp.BeginInit();
+                bmp.StreamSource     = new MemoryStream(jpeg);
+                bmp.CacheOption      = BitmapCacheOption.OnLoad;
+                bmp.DecodePixelWidth = 640;
+                bmp.EndInit();
+                bmp.Freeze();
+                img.Source = bmp;
+            }
+            catch { }
+        }, DispatcherPriority.Render, ct);
     }
 
-    private (Border, StackPanel, LibVLCSharp.WPF.VideoView, TextBlock, TextBlock, Ellipse, TextBlock, Border) GetTileControls(int idx) => idx switch
+    private Image GetTileImage(int idx) => idx switch
     {
-        0 => (Tile0Border, Tile0Empty, VlcView0, Tile0Name, Tile0Detail, Tile0Tally, Tile0Pkts, Tile0PgmBadge),
-        1 => (Tile1Border, Tile1Empty, VlcView1, Tile1Name, Tile1Detail, Tile1Tally, Tile1Pkts, Tile1PgmBadge),
-        2 => (Tile2Border, Tile2Empty, VlcView2, Tile2Name, Tile2Detail, Tile2Tally, Tile2Pkts, Tile2PgmBadge),
-        _ => (Tile3Border, Tile3Empty, VlcView3, Tile3Name, Tile3Detail, Tile3Tally, Tile3Pkts, Tile3PgmBadge),
+        0 => ImgTile0,
+        1 => ImgTile1,
+        2 => ImgTile2,
+        _ => ImgTile3
+    };
+
+    private StackPanel GetTileEmpty(int idx) => idx switch
+    {
+        0 => Tile0Empty,
+        1 => Tile1Empty,
+        2 => Tile2Empty,
+        _ => Tile3Empty
     };
 
     // ── Tile click = CUT ─────────────────────────────────────────────────────
-    // Clicking a tile puts that camera on air (tally program) and takes others off
     private void Tile0_Click(object sender, System.Windows.Input.MouseButtonEventArgs e) => CutToTile(0);
     private void Tile1_Click(object sender, System.Windows.Input.MouseButtonEventArgs e) => CutToTile(1);
     private void Tile2_Click(object sender, System.Windows.Input.MouseButtonEventArgs e) => CutToTile(2);
@@ -463,7 +538,7 @@ public partial class MainWindow : Window
 
     private void CutToTile(int idx)
     {
-        var devId = _tileDeviceId[idx];
+        var devId = _tileMjpegDevice[idx];
         if (devId == null)
         {
             TbStatus.Text = "Nenhuma câmera nesta posição.";
@@ -472,7 +547,6 @@ public partial class MainWindow : Window
         var dev = _devices.GetValueOrDefault(devId);
         if (dev == null) return;
 
-        // If webcam was on air, take it off before switching to an Android camera
         if (_localCamIsProgram)
         {
             StopLocalCamProgram();
@@ -481,7 +555,6 @@ public partial class MainWindow : Window
             BtnLocalCamProgram.Foreground = new SolidColorBrush(Color.FromRgb(0xCC, 0xCC, 0xCC));
         }
 
-        // Send program to this device, inactive to all others
         _ = Task.Run(async () =>
         {
             foreach (var d in _devices.Values)
@@ -598,7 +671,6 @@ public partial class MainWindow : Window
             return;
         }
 
-        // Take all Android cameras off air
         _ = Task.Run(async () =>
         {
             foreach (var d in _devices.Values)
@@ -608,8 +680,6 @@ public partial class MainWindow : Window
                 catch { }
         });
 
-        // FFmpeg: dshow → H264 → RTP to port 7000 (OBS) AND port 7001 (browser /live-stream)
-        // Encode once via tee muxer to avoid double encoding
         try
         {
             var ffArgs = $"-y -rtbufsize 100M -f dshow -i video=\"{camName}\" " +
@@ -658,7 +728,6 @@ public partial class MainWindow : Window
         if (_libVLC == null) return;
         try
         {
-            // VideoView criado sem MediaPlayer — associamos só depois do HWND existir
             var videoView = new LibVLCSharp.WPF.VideoView { Background = Brushes.Black };
 
             _localCamWindow = new Window
@@ -678,7 +747,6 @@ public partial class MainWindow : Window
                 TbStatus.Text = "Câmera do PC fechada.";
             };
 
-            // Loaded: HWND existe, agora é seguro associar player e iniciar
             _localCamWindow.Loaded += (_, _) =>
             {
                 try
@@ -689,7 +757,7 @@ public partial class MainWindow : Window
                     media.AddOption(":dshow-size=1280x720");
 
                     _localCamPlayer!.Media = media;
-                    videoView.MediaPlayer = _localCamPlayer;  // associa ao HWND existente
+                    videoView.MediaPlayer = _localCamPlayer;
                     _localCamPlayer.Play();
                 }
                 catch (Exception ex2)
