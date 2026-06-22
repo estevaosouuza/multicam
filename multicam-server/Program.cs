@@ -342,6 +342,15 @@ _ = Task.Run(async () =>
                                 await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "tally_update", device_id = dev.Id, state = "program" }));
                                 Console.WriteLine($"  [auto-program] {dev.Name}");
                             }
+                            // Reiniciar MJPEG FFmpeg quando câmera começa a transmitir (garante que IDR/SPS já estão disponíveis)
+                            if (newStatus is "streaming" or "camera_streaming")
+                            {
+                                if (dev.MjpegFfmpegProc == null || dev.MjpegFfmpegProc.HasExited)
+                                {
+                                    Console.WriteLine($"  [mjpeg] {dev.Name}: reiniciando FFmpeg (status={newStatus})");
+                                    StartDeviceMjpeg(dev);
+                                }
+                            }
                         }
                     }
                     if (root.TryGetProperty("preview_error", out var pe)) dev.PreviewError = pe.GetString() ?? "";
@@ -419,6 +428,8 @@ app.MapGet("/api/devices/telemetry", () => devices.Values.Select(d => new
 // ── Tally ──
 app.MapPost("/api/tally", async (HttpContext ctx) =>
 {
+    try
+    {
     using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
     var root = doc.RootElement;
     var deviceId = root.TryGetProperty("device_id", out var dv) ? dv.GetString() : null;
@@ -442,6 +453,12 @@ app.MapPost("/api/tally", async (HttpContext ctx) =>
     foreach (var dev in devices.Values) dev.TallyState = state;
     ManageProgramMpegts();
     return Results.Ok(new { sent = true, broadcast = true, state });
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[tally] error: {ex.Message}");
+        return Results.StatusCode(500);
+    }
 });
 
 // ── Sessions ──
@@ -1030,178 +1047,202 @@ while (true)
 // ─── Program MPEG-TS relay via FFmpeg (OBS porta 7000 + live-stream porta 7001) ─
 void ManageProgramMpegts()
 {
-    var pgmDevice = devices.Values.FirstOrDefault(d => d.TallyState == "program");
-    if (pgmDevice == null)
+    try
     {
-        // Nenhuma câmera em program — matar proc se existir
+        var pgmDevice = devices.Values.FirstOrDefault(d => d.TallyState == "program");
+        if (pgmDevice == null)
+        {
+            if (programMpegtsProc != null)
+            {
+                try { programMpegtsProc.Kill(true); } catch { }
+                programMpegtsProc = null;
+                programMpegtsRelayPort = 0;
+                Console.WriteLine("[program-mpegts] stopped — no program device");
+            }
+            return;
+        }
+
+        if (programMpegtsRelayPort == pgmDevice.RelayPort && programMpegtsProc != null && !programMpegtsProc.HasExited)
+            return;
+
         if (programMpegtsProc != null)
         {
             try { programMpegtsProc.Kill(true); } catch { }
             programMpegtsProc = null;
-            programMpegtsRelayPort = 0;
-            Console.WriteLine("[program-mpegts] stopped — no program device");
         }
-        return;
-    }
 
-    if (programMpegtsRelayPort == pgmDevice.RelayPort && programMpegtsProc != null && !programMpegtsProc.HasExited)
-    {
-        // Já está rodando para o device correto
-        return;
-    }
-
-    // Matar proc anterior se existir
-    if (programMpegtsProc != null)
-    {
-        try { programMpegtsProc.Kill(true); } catch { }
-        programMpegtsProc = null;
-    }
-
-    var sdpPath = Path.Combine(Path.GetTempPath(), $"multicam_program_{pgmDevice.Id}.sdp");
-    File.WriteAllText(sdpPath,
-        "v=0\r\n" +
-        "o=- 0 0 IN IP4 127.0.0.1\r\n" +
-        $"s=MultiCam Program {pgmDevice.Name}\r\n" +
-        "c=IN IP4 127.0.0.1\r\n" +
-        "t=0 0\r\n" +
-        $"m=video {pgmDevice.RelayPort} RTP/AVP 96\r\n" +
-        "a=rtpmap:96 H264/90000\r\n" +
-        "a=fmtp:96 packetization-mode=1\r\n");
-
-    var args = $"-y -protocol_whitelist file,udp,rtp " +
-               $"-fflags +discardcorrupt+nobuffer -flags low_delay " +
-               $"-analyzeduration 200000 -probesize 200000 " +
-               $"-i \"{sdpPath}\" " +
-               $"-c copy " +
-               $"-f tee \"[f=mpegts]udp://127.0.0.1:{ProgramPort}|[f=mpegts]udp://127.0.0.1:{LivePreviewPort}\"";
-
-    var psi = new ProcessStartInfo(ffmpegExe, args)
-    {
-        UseShellExecute       = false,
-        CreateNoWindow        = true,
-        RedirectStandardError = true,
-        RedirectStandardOutput = true,
-    };
-
-    try
-    {
-        programMpegtsProc = Process.Start(psi);
         programMpegtsRelayPort = pgmDevice.RelayPort;
-        Console.WriteLine($"[program-mpegts] started for {pgmDevice.Name} relay:{pgmDevice.RelayPort} → OBS:{ProgramPort} live:{LivePreviewPort}");
+
+        // Start in background — waits for IDR before FFmpeg can decode
+        _ = Task.Run(async () =>
+        {
+            var captured = pgmDevice;
+            while (captured.TallyState == "program" && captured.PreviewActive)
+            {
+                var sdpPath = Path.Combine(Path.GetTempPath(), $"multicam_pgm_{captured.Id}.sdp");
+                File.WriteAllText(sdpPath,
+                    "v=0\r\n" +
+                    "o=- 0 0 IN IP4 127.0.0.1\r\n" +
+                    $"s=MultiCam Program {captured.Name}\r\n" +
+                    "c=IN IP4 127.0.0.1\r\n" +
+                    "t=0 0\r\n" +
+                    $"m=video {captured.RelayPort} RTP/AVP 96\r\n" +
+                    "a=rtpmap:96 H264/90000\r\n" +
+                    "a=fmtp:96 packetization-mode=1\r\n");
+
+                var args = $"-y -protocol_whitelist file,udp,rtp " +
+                           $"-fflags +discardcorrupt+nobuffer -flags low_delay " +
+                           $"-analyzeduration 4000000 -probesize 1000000 " +
+                           $"-i \"{sdpPath}\" " +
+                           $"-c copy " +
+                           $"-f tee \"[f=mpegts]udp://127.0.0.1:{ProgramPort}|[f=mpegts]udp://127.0.0.1:{LivePreviewPort}\"";
+
+                Process? proc = null;
+                try { proc = Process.Start(new ProcessStartInfo(ffmpegExe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true }); }
+                catch (Exception ex) { Console.WriteLine($"[program-mpegts] start failed: {ex.Message}"); await Task.Delay(3000); continue; }
+
+                if (proc == null) { await Task.Delay(3000); continue; }
+
+                programMpegtsProc = proc;
+                Console.WriteLine($"[program-mpegts] started {captured.Name} relay:{captured.RelayPort} → OBS:{ProgramPort} live:{LivePreviewPort}");
+
+                // Log first 30 lines of stderr for diagnostics
+                _ = Task.Run(async () =>
+                {
+                    int n = 0;
+                    try { while (n++ < 30 && await proc.StandardError.ReadLineAsync() is string line) Console.WriteLine($"[pgm-ffmpeg] {line}"); }
+                    catch { }
+                });
+
+                await Task.Run(() => { try { proc.WaitForExit(); } catch { } });
+
+                if (programMpegtsProc == proc) programMpegtsProc = null;
+                Console.WriteLine($"[program-mpegts] exited (code {proc.ExitCode}) — restarting in 2s if still program");
+                await Task.Delay(2000);
+            }
+        });
     }
     catch (Exception ex)
     {
-        Console.WriteLine($"[program-mpegts] failed to start FFmpeg: {ex.Message}");
+        Console.WriteLine($"[program-mpegts] ManageProgramMpegts error: {ex.Message}");
     }
 }
 
-// ─── MJPEG relay per device ───────────────────────────────────────────────────
+// ─── MJPEG relay per device — loop de restart automático ──────────────────────
 void StartDeviceMjpeg(DeviceInfo dev)
 {
+    // Avoid starting a second loop if already running
+    if (dev.MjpegFfmpegProc != null && !dev.MjpegFfmpegProc.HasExited) return;
+
     _ = Task.Run(async () =>
     {
-        // Small delay to let the preview stream establish first
-        await Task.Delay(200);
-        if (!dev.PreviewActive) return;
-
-        var sdpPath = Path.Combine(Path.GetTempPath(), $"multicam_mjpeg_{dev.Id}.sdp");
-        File.WriteAllText(sdpPath,
-            "v=0\r\n" +
-            "o=- 0 0 IN IP4 127.0.0.1\r\n" +
-            $"s=MultiCam MJPEG {dev.Name}\r\n" +
-            "c=IN IP4 127.0.0.1\r\n" +
-            "t=0 0\r\n" +
-            $"m=video {dev.MjpegRelayPort} RTP/AVP 96\r\n" +
-            "a=rtpmap:96 H264/90000\r\n" +
-            "a=fmtp:96 packetization-mode=1\r\n");
-
-        var psi = new ProcessStartInfo(ffmpegExe,
-            $"-y -fflags +discardcorrupt+nobuffer -flags low_delay " +
-            $"-protocol_whitelist file,udp,rtp " +
-            $"-analyzeduration 200000 -probesize 200000 " +
-            $"-i \"{sdpPath}\" " +
-            $"-vf fps=5,scale=640:360 -c:v mjpeg -q:v 8 -an -f image2pipe -")
+        while (dev.PreviewActive)
         {
-            RedirectStandardOutput = true,
-            RedirectStandardError  = true,
-            UseShellExecute  = false,
-            CreateNoWindow   = true
-        };
+            // Aguarda 1s para dar tempo do IDR chegar antes do FFmpeg iniciar
+            await Task.Delay(1000);
+            if (!dev.PreviewActive) return;
 
-        Process? proc = null;
-        try { proc = Process.Start(psi); }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[mjpeg] {dev.Name}: failed to start FFmpeg: {ex.Message}");
-            return;
-        }
+            var sdpPath = Path.Combine(Path.GetTempPath(), $"multicam_mjpeg_{dev.Id}.sdp");
+            File.WriteAllText(sdpPath,
+                "v=0\r\n" +
+                "o=- 0 0 IN IP4 127.0.0.1\r\n" +
+                $"s=MultiCam MJPEG {dev.Name}\r\n" +
+                "c=IN IP4 127.0.0.1\r\n" +
+                "t=0 0\r\n" +
+                $"m=video {dev.MjpegRelayPort} RTP/AVP 96\r\n" +
+                "a=rtpmap:96 H264/90000\r\n" +
+                "a=fmtp:96 packetization-mode=1\r\n");
 
-        if (proc == null) return;
-        dev.MjpegFfmpegProc = proc;
-        Console.WriteLine($"[mjpeg] {dev.Name}: FFmpeg started (port {dev.MjpegRelayPort} → MJPEG)");
-
-        // Log FFmpeg stderr in background (errors show up in console)
-        _ = proc.StandardError.ReadToEndAsync().ContinueWith(t =>
-        {
-            var err = t.Result?.Trim();
-            if (!string.IsNullOrEmpty(err))
+            // analyzeduration 4s: garante receber pelo menos 1 IDR (Android envia a cada 2s)
+            var psi = new ProcessStartInfo(ffmpegExe,
+                $"-y -fflags +discardcorrupt+nobuffer -flags low_delay " +
+                $"-protocol_whitelist file,udp,rtp " +
+                $"-analyzeduration 4000000 -probesize 1000000 " +
+                $"-i \"{sdpPath}\" " +
+                $"-vf fps=5,scale=640:360 -c:v mjpeg -q:v 8 -an -f image2pipe -")
             {
-                var last = err.Split('\n').LastOrDefault(l => l.Contains("Error") || l.Contains("error") || l.Contains("failed") || l.Contains("Invalid"))?.Trim();
-                if (last != null) Console.WriteLine($"[mjpeg] {dev.Name} ffmpeg: {last}");
+                RedirectStandardOutput = true,
+                RedirectStandardError  = true,
+                UseShellExecute  = false,
+                CreateNoWindow   = true
+            };
+
+            Process? proc = null;
+            try { proc = Process.Start(psi); }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[mjpeg] {dev.Name}: start failed: {ex.Message}");
+                await Task.Delay(3000);
+                continue;
             }
-        });
 
-        var readBuf = new byte[1 << 16];
-        var carry   = new MemoryStream();
+            if (proc == null) { await Task.Delay(3000); continue; }
 
-        try
-        {
-            var stream = proc.StandardOutput.BaseStream;
-            while (dev.PreviewActive && !proc.HasExited)
+            dev.MjpegFfmpegProc = proc;
+            Console.WriteLine($"[mjpeg] {dev.Name}: FFmpeg iniciado porta {dev.MjpegRelayPort}");
+
+            // Log primeiras 30 linhas de stderr para diagnóstico
+            _ = Task.Run(async () =>
             {
-                int n = await stream.ReadAsync(readBuf);
-                if (n == 0) break;
-                carry.Write(readBuf, 0, n);
+                int n = 0;
+                try { while (n++ < 30 && await proc.StandardError.ReadLineAsync() is string line) Console.WriteLine($"[mjpeg:{dev.Name}] {line}"); }
+                catch { }
+            });
 
-                var data     = carry.ToArray();
-                int consumed = 0;
-                int pos      = 0;
+            var readBuf = new byte[1 << 16];
+            var carry   = new MemoryStream();
 
-                while (pos < data.Length - 1)
+            try
+            {
+                var stream = proc.StandardOutput.BaseStream;
+                while (dev.PreviewActive && !proc.HasExited)
                 {
-                    if (!(data[pos] == 0xFF && data[pos + 1] == 0xD8)) { pos++; continue; }
-                    int jStart = pos;
-                    int jEnd   = -1;
-                    for (int k = jStart + 2; k < data.Length - 1; k++)
-                        if (data[k] == 0xFF && data[k + 1] == 0xD9) { jEnd = k + 1; break; }
-                    if (jEnd < 0) break;
+                    int n = await stream.ReadAsync(readBuf);
+                    if (n == 0) break;
+                    carry.Write(readBuf, 0, n);
 
-                    var frame = data[jStart..(jEnd + 1)];
-                    dev.LatestJpegFrame = frame;
+                    var data     = carry.ToArray();
+                    int consumed = 0;
+                    int pos      = 0;
 
-                    lock (dev.JpegSubscriberLock)
+                    while (pos < data.Length - 1)
                     {
-                        foreach (var writer in dev.JpegSubscribers)
-                            writer.TryWrite(frame);
+                        if (!(data[pos] == 0xFF && data[pos + 1] == 0xD8)) { pos++; continue; }
+                        int jStart = pos;
+                        int jEnd   = -1;
+                        for (int k = jStart + 2; k < data.Length - 1; k++)
+                            if (data[k] == 0xFF && data[k + 1] == 0xD9) { jEnd = k + 1; break; }
+                        if (jEnd < 0) break;
+
+                        var frame = data[jStart..(jEnd + 1)];
+                        dev.LatestJpegFrame = frame;
+
+                        lock (dev.JpegSubscriberLock)
+                        {
+                            foreach (var writer in dev.JpegSubscribers)
+                                writer.TryWrite(frame);
+                        }
+
+                        consumed = jEnd + 1;
+                        pos      = consumed;
                     }
 
-                    consumed = jEnd + 1;
-                    pos      = consumed;
+                    carry = new MemoryStream();
+                    if (consumed < data.Length) carry.Write(data, consumed, data.Length - consumed);
                 }
-
-                carry = new MemoryStream();
-                if (consumed < data.Length) carry.Write(data, consumed, data.Length - consumed);
             }
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"[mjpeg] {dev.Name}: {ex.Message}");
-        }
-        finally
-        {
-            try { proc.Kill(true); } catch { }
-            if (dev.MjpegFfmpegProc == proc) dev.MjpegFfmpegProc = null;
-            Console.WriteLine($"[mjpeg] {dev.Name}: FFmpeg stopped");
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[mjpeg] {dev.Name}: {ex.Message}");
+            }
+            finally
+            {
+                try { proc.Kill(true); } catch { }
+                if (dev.MjpegFfmpegProc == proc) dev.MjpegFfmpegProc = null;
+                Console.WriteLine($"[mjpeg] {dev.Name}: FFmpeg parou (exit {proc.ExitCode}) — reiniciando em 2s");
+            }
+
+            if (dev.PreviewActive) await Task.Delay(2000);
         }
     });
 }
