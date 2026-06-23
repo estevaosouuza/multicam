@@ -32,6 +32,19 @@ int AllocPreviewPort() { lock (previewPortLock) { return nextPreviewPort++; } }
 
 InitializeDatabase(recordingsDb);
 
+// ─── Kill orphan FFmpeg processes from previous server instance ────────────────
+// On Windows, child processes survive parent death — old FFmpeg hold UDP ports
+// that the new server needs for MJPEG and program relays.
+try
+{
+    foreach (var p in System.Diagnostics.Process.GetProcessesByName("ffmpeg"))
+    {
+        try { p.Kill(true); p.WaitForExit(500); } catch { }
+    }
+    Console.WriteLine("[startup] orphan ffmpeg processes killed");
+}
+catch { }
+
 // ─── Resolve FFmpeg path (reads registry PATH — works even if process PATH is stale) ──
 var ffmpegExe = FindFfmpegExe();
 Console.WriteLine($"FFmpeg: {ffmpegExe}");
@@ -209,16 +222,26 @@ _ = Task.Run(async () =>
                                 {
                                     var r = await previewSocket.ReceiveAsync();
                                     capturedDevice.PacketsRecv++;
-                                    capturedDevice.LastSeen = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                                    var pktTs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                                    capturedDevice.LastSeen = pktTs;
+                                    capturedDevice.LastPacketsRecvTs = pktTs;
                                     // Sniff H264 SPS/PPS from RTP payload (header = 12 bytes)
-                                    // Handles single-NALU packets (type 7/8) and STAP-A (type 24)
+                                    // Handles: single NAL (type 7/8), STAP-A (type 24), AVCC codec config (type 0)
                                     if (r.Buffer.Length > 12)
                                     {
                                         var nalType = r.Buffer[12] & 0x1F;
+                                        if (capturedDevice.PacketsRecv == 1)
+                                            Console.WriteLine($"  [relay] {capturedDevice.Name}: primeiro RTP nalType={nalType} len={r.Buffer.Length}");
                                         if (nalType == 7 && capturedDevice.CachedSps == null)
+                                        {
                                             capturedDevice.CachedSps = r.Buffer[12..];
+                                            Console.WriteLine($"  [relay] {capturedDevice.Name}: SPS capturado (type7) {capturedDevice.CachedSps.Length}B");
+                                        }
                                         else if (nalType == 8 && capturedDevice.CachedPps == null)
+                                        {
                                             capturedDevice.CachedPps = r.Buffer[12..];
+                                            Console.WriteLine($"  [relay] {capturedDevice.Name}: PPS capturado (type8) {capturedDevice.CachedPps.Length}B");
+                                        }
                                         else if (nalType == 24 && r.Buffer.Length > 15)
                                         {
                                             // STAP-A: multiple NALUs packed in one RTP packet
@@ -230,11 +253,63 @@ _ = Task.Run(async () =>
                                                 if (naluLen <= 0 || pos + naluLen > r.Buffer.Length) break;
                                                 var inner = r.Buffer[pos] & 0x1F;
                                                 if (inner == 7 && capturedDevice.CachedSps == null)
+                                                {
                                                     capturedDevice.CachedSps = r.Buffer[pos..(pos + naluLen)];
+                                                    Console.WriteLine($"  [relay] {capturedDevice.Name}: SPS capturado (STAP-A) {capturedDevice.CachedSps.Length}B");
+                                                }
                                                 else if (inner == 8 && capturedDevice.CachedPps == null)
+                                                {
                                                     capturedDevice.CachedPps = r.Buffer[pos..(pos + naluLen)];
+                                                    Console.WriteLine($"  [relay] {capturedDevice.Name}: PPS capturado (STAP-A) {capturedDevice.CachedPps.Length}B");
+                                                }
                                                 pos += naluLen;
                                             }
+                                        }
+                                        else if (nalType == 0 && r.Buffer.Length > 20)
+                                        {
+                                            // AVCC codec config: [4-byte SPS len][SPS NALU][4-byte PPS len][PPS NALU]
+                                            // Some Samsung encoders skip Annex B start codes
+                                            try
+                                            {
+                                                int p = 12;
+                                                int n1Len = (r.Buffer[p]<<24)|(r.Buffer[p+1]<<16)|(r.Buffer[p+2]<<8)|r.Buffer[p+3];
+                                                if (n1Len > 0 && n1Len < 500 && p + 4 + n1Len <= r.Buffer.Length)
+                                                {
+                                                    var n1 = r.Buffer[(p+4)..(p+4+n1Len)];
+                                                    var t1 = n1[0] & 0x1F;
+                                                    if (t1 == 7 && capturedDevice.CachedSps == null)
+                                                    {
+                                                        capturedDevice.CachedSps = n1;
+                                                        Console.WriteLine($"  [relay] {capturedDevice.Name}: SPS capturado (AVCC) {n1.Length}B");
+                                                    }
+                                                    else if (t1 == 8 && capturedDevice.CachedPps == null)
+                                                    {
+                                                        capturedDevice.CachedPps = n1;
+                                                        Console.WriteLine($"  [relay] {capturedDevice.Name}: PPS capturado (AVCC) {n1.Length}B");
+                                                    }
+                                                    p += 4 + n1Len;
+                                                    if (p + 4 <= r.Buffer.Length)
+                                                    {
+                                                        int n2Len = (r.Buffer[p]<<24)|(r.Buffer[p+1]<<16)|(r.Buffer[p+2]<<8)|r.Buffer[p+3];
+                                                        if (n2Len > 0 && n2Len < 500 && p + 4 + n2Len <= r.Buffer.Length)
+                                                        {
+                                                            var n2 = r.Buffer[(p+4)..(p+4+n2Len)];
+                                                            var t2 = n2[0] & 0x1F;
+                                                            if (t2 == 7 && capturedDevice.CachedSps == null)
+                                                            {
+                                                                capturedDevice.CachedSps = n2;
+                                                                Console.WriteLine($"  [relay] {capturedDevice.Name}: SPS capturado (AVCC2) {n2.Length}B");
+                                                            }
+                                                            else if (t2 == 8 && capturedDevice.CachedPps == null)
+                                                            {
+                                                                capturedDevice.CachedPps = n2;
+                                                                Console.WriteLine($"  [relay] {capturedDevice.Name}: PPS capturado (AVCC2) {n2.Length}B");
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            catch { }
                                         }
                                     }
                                     // Relay individual (para preview no dashboard)
@@ -263,7 +338,7 @@ _ = Task.Run(async () =>
                     StartDeviceMjpeg(device);
 
                     // Auto-program: device already streaming when server (re)starts — no status_update transition fires
-                    if (device.PreviewStatus == "streaming" && !devices.Values.Any(d => d.TallyState == "program"))
+                    if ((device.PreviewStatus is "streaming" or "camera_streaming") && !devices.Values.Any(d => d.TallyState == "program"))
                     {
                         device.TallyState = "program";
                         await SendUdp(device.EndPoint, new { type = "tally", state = "program" });
@@ -372,7 +447,7 @@ _ = Task.Run(async () =>
                             dev.PreviewStatus = newStatus;
                             Console.WriteLine($"  [preview] {dev.Name} → {newStatus}" + (root.TryGetProperty("preview_error", out var pe2) ? $" ({pe2.GetString()})" : ""));
                             // Auto-program: se nenhuma câmera está no ar, coloca a primeira que entra em streaming
-                            if (newStatus == "streaming" && !devices.Values.Any(d => d.TallyState == "program"))
+                            if ((newStatus is "streaming" or "camera_streaming") && !devices.Values.Any(d => d.TallyState == "program"))
                             {
                                 dev.TallyState = "program";
                                 await SendUdp(dev.EndPoint, new { type = "tally", state = "program" });
@@ -415,6 +490,36 @@ _ = Task.Run(async () =>
     {
         await Task.Delay(5000);
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+        // Stale-stream detection: if device claims to be streaming but no packets for 15s, restart encoder
+        foreach (var kv in devices)
+        {
+            var dev = kv.Value;
+            if (!dev.PreviewActive || dev.EndPoint == null) continue;
+            if (dev.PreviewStatus is not ("streaming" or "camera_streaming")) continue;
+            var lastPkt = dev.LastPacketsRecvTs > 0 ? dev.LastPacketsRecvTs : dev.LastPreviewRequestTs;
+            if (lastPkt == 0 || (now - lastPkt) <= 15_000) continue;
+
+            Console.WriteLine($"[stale] {dev.Name}: sem pacotes há {(now - lastPkt)/1000}s — reiniciando encoder");
+            dev.LastPacketsRecvTs = now;         // reset para evitar loop de restart
+            dev.LastPreviewRequestTs = now;
+            dev.CachedSps = null;               // força MJPEG a esperar novo codec config
+            dev.CachedPps = null;
+            StartDeviceMjpeg(dev);              // mata FFmpeg atual e reinicia loop
+
+            var capturedDev = dev;
+            _ = Task.Run(async () =>
+            {
+                await SendUdp(capturedDev.EndPoint!, new { type = "stop_preview" });
+                await Task.Delay(2000);
+                if (capturedDev.PreviewActive)
+                {
+                    await SendUdp(capturedDev.EndPoint!, new { type = "request_preview", port = capturedDev.PreviewPort, resolution = "1080p", fps = 30, bitrate = 8_000_000 });
+                    Console.WriteLine($"  → request_preview (stale restart) → {capturedDev.Name}");
+                }
+            });
+        }
+
         foreach (var kv in devices)
         {
             if (now - kv.Value.LastSeen > 30_000)
@@ -462,6 +567,30 @@ app.MapGet("/api/devices/telemetry", () => devices.Values.Select(d => new
     d.Id, d.Name,
     d.PacketsRecv, d.PacketsLost, jitter_ms = Math.Round(d.JitterMs, 2), rtt_ms = d.RttMs
 }));
+
+// ── Device control ──
+app.MapPost("/api/devices/{id}/restart_preview", async (string id) =>
+{
+    if (!devices.TryGetValue(id, out var dev) || dev.EndPoint == null)
+        return Results.NotFound(new { error = "device not found" });
+    dev.CachedSps = null;
+    dev.CachedPps = null;
+    dev.LastPacketsRecvTs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    dev.LastPreviewRequestTs = dev.LastPacketsRecvTs;
+    StartDeviceMjpeg(dev);
+    _ = Task.Run(async () =>
+    {
+        await SendUdp(dev.EndPoint!, new { type = "stop_preview" });
+        await Task.Delay(2000);
+        if (dev.PreviewActive)
+        {
+            await SendUdp(dev.EndPoint!, new { type = "request_preview", port = dev.PreviewPort, resolution = "1080p", fps = 30, bitrate = 8_000_000 });
+            Console.WriteLine($"  → request_preview (manual restart) → {dev.Name}");
+        }
+    });
+    Console.WriteLine($"[restart_preview] {dev.Name} — manual trigger");
+    return Results.Ok(new { status = "restart_triggered", device = dev.Name });
+});
 
 // ── Tally ──
 app.MapPost("/api/tally", async (HttpContext ctx) =>
@@ -1211,7 +1340,7 @@ void StartDeviceMjpeg(DeviceInfo dev)
     // Kill existing process and invalidate any older loop before starting a new one
     if (dev.MjpegFfmpegProc != null && !dev.MjpegFfmpegProc.HasExited)
     {
-        try { dev.MjpegFfmpegProc.Kill(true); } catch { } // non-blocking
+        try { dev.MjpegFfmpegProc.Kill(true); dev.MjpegFfmpegProc.WaitForExit(1000); } catch { }
         dev.MjpegFfmpegProc = null;
     }
     var myVersion = ++dev.MjpegLoopVersion;
@@ -1229,11 +1358,23 @@ void StartDeviceMjpeg(DeviceInfo dev)
                 await Task.Delay(100);
             if (!dev.PreviewActive) return;
 
-            var mjpegSpropLine = (dev.CachedSps != null && dev.CachedPps != null)
-                ? $"a=fmtp:96 packetization-mode=1;sprop-parameter-sets={Convert.ToBase64String(dev.CachedSps)},{Convert.ToBase64String(dev.CachedPps)}\r\n"
-                : "a=fmtp:96 packetization-mode=1\r\n";
-            if (dev.CachedSps != null)
-                Console.WriteLine($"  [mjpeg] {dev.Name}: SPS/PPS injetados no SDP");
+            // SPS/PPS não chegaram: reinicia o stream para forçar novo codec config
+            if (dev.CachedSps == null || dev.CachedPps == null)
+            {
+                Console.WriteLine($"[mjpeg] {dev.Name}: SPS/PPS não capturados em 8s — reiniciando stream para obter parâmetros");
+                if (dev.PreviewActive && dev.EndPoint != null)
+                {
+                    await SendUdp(dev.EndPoint, new { type = "stop_preview" });
+                    await Task.Delay(800);
+                    if (dev.PreviewActive && dev.MjpegLoopVersion == myVersion)
+                        await SendUdp(dev.EndPoint, new { type = "request_preview", port = dev.PreviewPort, resolution = "1080p", fps = 30, bitrate = 8_000_000 });
+                }
+                await Task.Delay(3000);
+                continue;
+            }
+
+            var mjpegSpropLine = $"a=fmtp:96 packetization-mode=1;sprop-parameter-sets={Convert.ToBase64String(dev.CachedSps)},{Convert.ToBase64String(dev.CachedPps)}\r\n";
+            Console.WriteLine($"  [mjpeg] {dev.Name}: SPS/PPS injetados no SDP");
 
             var sdpPath = Path.Combine(Path.GetTempPath(), $"multicam_mjpeg_{dev.Id}.sdp");
             File.WriteAllText(sdpPath,
@@ -1243,6 +1384,7 @@ void StartDeviceMjpeg(DeviceInfo dev)
                 "c=IN IP4 127.0.0.1\r\n" +
                 "t=0 0\r\n" +
                 $"m=video {dev.MjpegRelayPort} RTP/AVP 96\r\n" +
+                "a=rtcp-mux\r\n" +
                 "a=rtpmap:96 H264/90000\r\n" +
                 mjpegSpropLine);
 
@@ -1341,9 +1483,9 @@ void StartDeviceMjpeg(DeviceInfo dev)
             }
             finally
             {
-                try { proc.Kill(true); } catch { }
+                try { if (!proc.HasExited) { proc.Kill(true); proc.WaitForExit(1000); } } catch { }
                 if (dev.MjpegFfmpegProc == proc) dev.MjpegFfmpegProc = null;
-                Console.WriteLine($"[mjpeg] {dev.Name}: FFmpeg parou (exit {proc.ExitCode}) — reiniciando em 2s");
+                Console.WriteLine($"[mjpeg] {dev.Name}: FFmpeg parou (exit {(proc.HasExited ? proc.ExitCode : -1)}) — reiniciando em 2s");
             }
 
             if (dev.PreviewActive && dev.MjpegLoopVersion == myVersion)
@@ -1508,6 +1650,7 @@ class DeviceInfo
     public string PreviewStatus { get; set; } = "";
     public string PreviewError { get; set; } = "";
     public long LastPreviewRequestTs { get; set; }
+    public long LastPacketsRecvTs { get; set; }   // last time a relay packet arrived
     // H264 parameter sets cached from RTP relay — injected into SDP so FFmpeg probes successfully
     public byte[]? CachedSps { get; set; }
     public byte[]? CachedPps { get; set; }
