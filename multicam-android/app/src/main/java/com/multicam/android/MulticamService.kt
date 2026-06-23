@@ -97,6 +97,9 @@ class MulticamService : LifecycleService() {
     @Volatile private var packetsSentPreview: Long = 0L
     @Volatile private var packetsSentProgram: Long = 0L
 
+    // Exposed so force_idr command can request a sync frame without restarting the encoder
+    @Volatile private var previewCodec: MediaCodec? = null
+
     @Volatile private var previewStatus = "idle"
     @Volatile private var previewError = ""
 
@@ -318,6 +321,17 @@ class MulticamService : LifecycleService() {
                     Log.i(TAG, "tally=$state")
                 }
 
+                "force_idr" -> {
+                    try {
+                        val bundle = android.os.Bundle()
+                        bundle.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                        previewCodec?.setParameters(bundle)
+                        Log.i(TAG, "force_idr applied")
+                    } catch (ex: Exception) {
+                        Log.w(TAG, "force_idr failed: ${ex.message}")
+                    }
+                }
+
                 "command" -> Log.i(TAG, "command: ${jo.optString("action")}")
 
                 else -> Log.v(TAG, "unknown type=$type from $senderIp")
@@ -494,6 +508,7 @@ class MulticamService : LifecycleService() {
             }
             val encoderSurface = codec.createInputSurface()
             codec.start()
+            previewCodec = codec
             sendStatusUpdate(serverIp, "encoder_ready")
 
             camera = openCameraDevice(cameraManager, cameraId)
@@ -560,9 +575,12 @@ class MulticamService : LifecycleService() {
                     if (outBuf != null && bufInfo.size > 0) {
                         val nal = ByteArray(bufInfo.size)
                         outBuf.get(nal)
-                        sendRtpFragmented(udpSocket, nal, serverAddr, port, ssrc, rtpSeqPreview)
-                        rtpSeqPreview = (rtpSeqPreview + 1) and 0xFFFF
-                        packetsSentPreview++
+                        val nalUnits = if (hasAnnexBStartCode(nal)) annexBToNalUnits(nal) else listOf(nal)
+                        for (nalUnit in nalUnits) {
+                            if (nalUnit.isEmpty()) continue
+                            rtpSeqPreview = sendRtpFragmented(udpSocket, nalUnit, serverAddr, port, ssrc, rtpSeqPreview)
+                            packetsSentPreview++
+                        }
                         if (packetsSentPreview == 1L) {
                             previewStatus = "streaming"
                             sendStatusUpdate(serverIp, "streaming")
@@ -588,6 +606,7 @@ class MulticamService : LifecycleService() {
             Log.e(TAG, "preview stream error: ${ex.message}", ex)
         } finally {
             previewEncoderRunning = false
+            previewCodec = null
             synchronized(this) { encWidthForTexture = 0; encHeightForTexture = 0 }
             try { session?.stopRepeating() } catch (_: Exception) {}
             try { session?.close() } catch (_: Exception) {}
@@ -650,9 +669,12 @@ class MulticamService : LifecycleService() {
                     if (outBuf != null && bufInfo.size > 0) {
                         val nal = ByteArray(bufInfo.size)
                         outBuf.get(nal)
-                        sendRtpFragmented(udpSocket, nal, serverAddr, port, ssrc, rtpSeqProgram)
-                        rtpSeqProgram = (rtpSeqProgram + 1) and 0xFFFF
-                        packetsSentProgram++
+                        val nalUnits = if (hasAnnexBStartCode(nal)) annexBToNalUnits(nal) else listOf(nal)
+                        for (nalUnit in nalUnits) {
+                            if (nalUnit.isEmpty()) continue
+                            rtpSeqProgram = sendRtpFragmented(udpSocket, nalUnit, serverAddr, port, ssrc, rtpSeqProgram)
+                            packetsSentProgram++
+                        }
                         sendTelemetry(telemetrySocket, serverAddr, rtpSeqProgram, packetsSentProgram)
                     }
                     codec.releaseOutputBuffer(outIdx, false)
@@ -688,6 +710,11 @@ class MulticamService : LifecycleService() {
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                // Inline SPS+PPS before every IDR — decoders joining mid-stream (FFmpeg relay) can decode without seeing stream start
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+                }
+                try { setInteger("prepend-sps-pps-to-idr-frames", 1) } catch (_: Exception) {}
             }
             val c = MediaCodec.createEncoderByType("video/avc")
             try {
@@ -723,9 +750,10 @@ class MulticamService : LifecycleService() {
         socket.send(DatagramPacket(rtp, rtp.size, addr, port))
     }
 
-    private fun sendRtpFragmented(socket: DatagramSocket, nal: ByteArray, addr: InetAddress, port: Int, ssrc: Int, seq: Int) {
+    // Returns the next sequence number to use (caller must assign back)
+    private fun sendRtpFragmented(socket: DatagramSocket, nal: ByteArray, addr: InetAddress, port: Int, ssrc: Int, seq: Int): Int {
         val mtu = 1200
-        if (nal.size <= mtu - 12) { sendRtp(socket, nal, addr, port, ssrc, seq); return }
+        if (nal.size <= mtu - 12) { sendRtp(socket, nal, addr, port, ssrc, seq); return (seq + 1) and 0xFFFF }
         val nalHeader = nal[0]
         val nalType = nalHeader.toInt() and 0x1F
         val fuIndicator = ((nalHeader.toInt() and 0xE0) or 28).toByte()
@@ -751,6 +779,38 @@ class MulticamService : LifecycleService() {
             socket.send(DatagramPacket(rtp, rtp.size, addr, port))
             localSeq = (localSeq + 1) and 0xFFFF; offset += chunkSize
         }
+        return localSeq
+    }
+
+    private fun hasAnnexBStartCode(data: ByteArray): Boolean =
+        data.size >= 3 && data[0] == 0.toByte() && data[1] == 0.toByte() &&
+        (data[2] == 1.toByte() || (data.size >= 4 && data[2] == 0.toByte() && data[3] == 1.toByte()))
+
+    // Splits an Annex-B buffer containing multiple NAL units (e.g. SPS+PPS+IDR) into individual raw NALs
+    private fun annexBToNalUnits(data: ByteArray): List<ByteArray> {
+        val result = mutableListOf<ByteArray>()
+        var i = 0
+        while (i < data.size) {
+            val startLen = when {
+                i + 3 < data.size && data[i] == 0.toByte() && data[i+1] == 0.toByte() && data[i+2] == 0.toByte() && data[i+3] == 1.toByte() -> 4
+                i + 2 < data.size && data[i] == 0.toByte() && data[i+1] == 0.toByte() && data[i+2] == 1.toByte() -> 3
+                else -> { i++; continue }
+            }
+            val nalStart = i + startLen
+            if (nalStart >= data.size) break
+            var nalEnd = data.size
+            var j = nalStart + 1
+            while (j + 2 < data.size) {
+                if (data[j] == 0.toByte() && data[j+1] == 0.toByte() &&
+                    (data[j+2] == 1.toByte() || (j + 3 < data.size && data[j+2] == 0.toByte() && data[j+3] == 1.toByte()))) {
+                    nalEnd = j; break
+                }
+                j++
+            }
+            result.add(data.copyOfRange(nalStart, nalEnd))
+            i = nalEnd
+        }
+        return if (result.isEmpty()) listOf(data) else result
     }
 
     private fun sendTelemetry(socket: DatagramSocket, addr: InetAddress, seq: Int, packetsSent: Long) {

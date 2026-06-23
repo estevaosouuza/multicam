@@ -26,6 +26,7 @@ var nextPreviewPort = PreviewBasePort;
 var previewPortLock = new object();
 Process? programMpegtsProc = null;
 int programMpegtsRelayPort = 0;
+int programMpegtsLoopVersion = 0;
 
 int AllocPreviewPort() { lock (previewPortLock) { return nextPreviewPort++; } }
 
@@ -183,12 +184,12 @@ _ = Task.Run(async () =>
                     {
                         type = "request_preview",
                         port = device.PreviewPort,
-                        resolution = "360p",
-                        fps = 15,
-                        bitrate = 300000
+                        resolution = "1080p",
+                        fps = 30,
+                        bitrate = 8_000_000
                     });
                     device.LastPreviewRequestTs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    Console.WriteLine($"  → request_preview sent (server port {device.PreviewPort})");
+                    Console.WriteLine($"  → request_preview sent 1080p/30fps (server port {device.PreviewPort})");
                     device.PreviewActive = true;
 
                     // Abrir socket UDP para receber RTP de preview nesta porta e fazer relay local
@@ -209,6 +210,33 @@ _ = Task.Run(async () =>
                                     var r = await previewSocket.ReceiveAsync();
                                     capturedDevice.PacketsRecv++;
                                     capturedDevice.LastSeen = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                                    // Sniff H264 SPS/PPS from RTP payload (header = 12 bytes)
+                                    // Handles single-NALU packets (type 7/8) and STAP-A (type 24)
+                                    if (r.Buffer.Length > 12)
+                                    {
+                                        var nalType = r.Buffer[12] & 0x1F;
+                                        if (nalType == 7 && capturedDevice.CachedSps == null)
+                                            capturedDevice.CachedSps = r.Buffer[12..];
+                                        else if (nalType == 8 && capturedDevice.CachedPps == null)
+                                            capturedDevice.CachedPps = r.Buffer[12..];
+                                        else if (nalType == 24 && r.Buffer.Length > 15)
+                                        {
+                                            // STAP-A: multiple NALUs packed in one RTP packet
+                                            int pos = 13; // skip RTP (12) + STAP-A header (1)
+                                            while (pos + 2 <= r.Buffer.Length)
+                                            {
+                                                int naluLen = (r.Buffer[pos] << 8) | r.Buffer[pos + 1];
+                                                pos += 2;
+                                                if (naluLen <= 0 || pos + naluLen > r.Buffer.Length) break;
+                                                var inner = r.Buffer[pos] & 0x1F;
+                                                if (inner == 7 && capturedDevice.CachedSps == null)
+                                                    capturedDevice.CachedSps = r.Buffer[pos..(pos + naluLen)];
+                                                else if (inner == 8 && capturedDevice.CachedPps == null)
+                                                    capturedDevice.CachedPps = r.Buffer[pos..(pos + naluLen)];
+                                                pos += naluLen;
+                                            }
+                                        }
+                                    }
                                     // Relay individual (para preview no dashboard)
                                     try { await relaySocket.SendAsync(r.Buffer, r.Buffer.Length, relayEP); }
                                     catch { }
@@ -233,6 +261,16 @@ _ = Task.Run(async () =>
 
                     // Start MJPEG relay for desktop tiles
                     StartDeviceMjpeg(device);
+
+                    // Auto-program: device already streaming when server (re)starts — no status_update transition fires
+                    if (device.PreviewStatus == "streaming" && !devices.Values.Any(d => d.TallyState == "program"))
+                    {
+                        device.TallyState = "program";
+                        await SendUdp(device.EndPoint, new { type = "tally", state = "program" });
+                        ManageProgramMpegts();
+                        await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "tally_update", device_id = device.Id, state = "program" }));
+                        Console.WriteLine($"  [auto-program] {device.Name} (from announce, already streaming)");
+                    }
                 }
                 else
                 {
@@ -248,11 +286,11 @@ _ = Task.Run(async () =>
                         {
                             type = "request_preview",
                             port = device.PreviewPort,
-                            resolution = "360p",
-                            fps = 15,
-                            bitrate = 300000
+                            resolution = "1080p",
+                            fps = 30,
+                            bitrate = 8_000_000
                         });
-                        Console.WriteLine($"  → request_preview RETRY → {device.Name} (status was '{device.PreviewStatus}')");
+                        Console.WriteLine($"  → request_preview RETRY 1080p/30fps → {device.Name} (status was '{device.PreviewStatus}')");
                     }
                 }
 
@@ -593,6 +631,16 @@ app.MapGet("/api/recordings/{id}/download", (string id) =>
 });
 
 app.MapGet("/api/health", () => Results.Ok(new { status = "ok", devices = devices.Count, sessions = sessions.Count }));
+
+// Serve latest Android APK for wireless install (browse to http://<server>:8080/apk from phone)
+app.MapGet("/apk", () =>
+{
+    var apkPath = Path.Combine(AppContext.BaseDirectory, "multicam-debug.apk");
+    if (!File.Exists(apkPath)) apkPath = @"C:\Users\Lenovo\Desktop\multicam-debug.apk";
+    return File.Exists(apkPath)
+        ? Results.File(apkPath, "application/vnd.android.package-archive", "multicam-debug.apk")
+        : Results.NotFound("APK not found — build first");
+});
 
 // ── Stream MJPEG para o navegador via FFmpeg (porta 7001, separada do OBS) ──
 app.MapGet("/live-stream", async (HttpContext ctx) =>
@@ -1067,18 +1115,31 @@ void ManageProgramMpegts()
 
         if (programMpegtsProc != null)
         {
-            try { programMpegtsProc.Kill(true); } catch { }
+            try { programMpegtsProc.Kill(true); programMpegtsProc.WaitForExit(1000); } catch { }
             programMpegtsProc = null;
         }
 
         programMpegtsRelayPort = pgmDevice.RelayPort;
 
+        // Increment version so any older loop recognises it is stale and exits
+        var myLoopVersion = ++programMpegtsLoopVersion;
+
         // Start in background — waits for IDR before FFmpeg can decode
         _ = Task.Run(async () =>
         {
             var captured = pgmDevice;
-            while (captured.TallyState == "program" && captured.PreviewActive)
+            while (captured.TallyState == "program" && captured.PreviewActive && programMpegtsLoopVersion == myLoopVersion)
             {
+                // Wait for SPS/PPS to be sniffed from relay (up to 8s) before writing SDP
+                for (int w = 0; w < 80 && (captured.CachedSps == null || captured.CachedPps == null) && captured.PreviewActive; w++)
+                    await Task.Delay(100);
+
+                var spropLine = (captured.CachedSps != null && captured.CachedPps != null)
+                    ? $"a=fmtp:96 packetization-mode=1;sprop-parameter-sets={Convert.ToBase64String(captured.CachedSps)},{Convert.ToBase64String(captured.CachedPps)}\r\n"
+                    : "a=fmtp:96 packetization-mode=1\r\n";
+                if (captured.CachedSps != null)
+                    Console.WriteLine($"  [pgm] SPS/PPS cached — injetando sprop no SDP de {captured.Name}");
+
                 var sdpPath = Path.Combine(Path.GetTempPath(), $"multicam_pgm_{captured.Id}.sdp");
                 File.WriteAllText(sdpPath,
                     "v=0\r\n" +
@@ -1088,14 +1149,15 @@ void ManageProgramMpegts()
                     "t=0 0\r\n" +
                     $"m=video {captured.RelayPort} RTP/AVP 96\r\n" +
                     "a=rtpmap:96 H264/90000\r\n" +
-                    "a=fmtp:96 packetization-mode=1\r\n");
+                    spropLine);
 
+                // Dois outputs independentes (sem tee — tee muxer tem bug com [] no Windows)
                 var args = $"-y -protocol_whitelist file,udp,rtp " +
-                           $"-fflags +discardcorrupt+nobuffer -flags low_delay " +
-                           $"-analyzeduration 4000000 -probesize 1000000 " +
+                           $"-fflags +nobuffer -flags low_delay " +
+                           $"-analyzeduration 10000000 -probesize 2000000 " +
                            $"-i \"{sdpPath}\" " +
-                           $"-c copy " +
-                           $"-f tee \"[f=mpegts]udp://127.0.0.1:{ProgramPort}|[f=mpegts]udp://127.0.0.1:{LivePreviewPort}\"";
+                           $"-map 0:v -c:v copy -f mpegts \"udp://127.0.0.1:{ProgramPort}?pkt_size=1316\" " +
+                           $"-map 0:v -c:v copy -f mpegts \"udp://127.0.0.1:{LivePreviewPort}?pkt_size=1316\"";
 
                 Process? proc = null;
                 try { proc = Process.Start(new ProcessStartInfo(ffmpegExe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true }); }
@@ -1106,11 +1168,22 @@ void ManageProgramMpegts()
                 programMpegtsProc = proc;
                 Console.WriteLine($"[program-mpegts] started {captured.Name} relay:{captured.RelayPort} → OBS:{ProgramPort} live:{LivePreviewPort}");
 
-                // Log first 30 lines of stderr for diagnostics
+                // Ask Android to send fresh IDR (with inline SPS+PPS) so OBS-bound FFmpeg can decode without seeing stream start
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(300);
+                    if (captured.PreviewActive && captured.EndPoint != null)
+                    {
+                        await SendUdp(captured.EndPoint, new { type = "force_idr" });
+                        Console.WriteLine($"  [pgm-ffmpeg] {captured.Name}: force_idr sent");
+                    }
+                });
+
+                // Drain stderr continuously — not draining causes FFmpeg to deadlock when pipe fills
                 _ = Task.Run(async () =>
                 {
                     int n = 0;
-                    try { while (n++ < 30 && await proc.StandardError.ReadLineAsync() is string line) Console.WriteLine($"[pgm-ffmpeg] {line}"); }
+                    try { while (await proc.StandardError.ReadLineAsync() is string line) { if (n++ < 60) Console.WriteLine($"[pgm-ffmpeg] {line}"); } }
                     catch { }
                 });
 
@@ -1118,7 +1191,8 @@ void ManageProgramMpegts()
 
                 if (programMpegtsProc == proc) programMpegtsProc = null;
                 Console.WriteLine($"[program-mpegts] exited (code {proc.ExitCode}) — restarting in 2s if still program");
-                await Task.Delay(2000);
+                await Task.Delay(500); // give OS time to release UDP port binding
+                await Task.Delay(1500);
             }
         });
     }
@@ -1138,9 +1212,16 @@ void StartDeviceMjpeg(DeviceInfo dev)
     {
         while (dev.PreviewActive)
         {
-            // Aguarda 1s para dar tempo do IDR chegar antes do FFmpeg iniciar
-            await Task.Delay(1000);
+            // Aguarda SPS/PPS serem capturados no relay (até 8s) antes de iniciar FFmpeg
+            for (int w = 0; w < 80 && (dev.CachedSps == null || dev.CachedPps == null) && dev.PreviewActive; w++)
+                await Task.Delay(100);
             if (!dev.PreviewActive) return;
+
+            var mjpegSpropLine = (dev.CachedSps != null && dev.CachedPps != null)
+                ? $"a=fmtp:96 packetization-mode=1;sprop-parameter-sets={Convert.ToBase64String(dev.CachedSps)},{Convert.ToBase64String(dev.CachedPps)}\r\n"
+                : "a=fmtp:96 packetization-mode=1\r\n";
+            if (dev.CachedSps != null)
+                Console.WriteLine($"  [mjpeg] {dev.Name}: SPS/PPS injetados no SDP");
 
             var sdpPath = Path.Combine(Path.GetTempPath(), $"multicam_mjpeg_{dev.Id}.sdp");
             File.WriteAllText(sdpPath,
@@ -1151,7 +1232,7 @@ void StartDeviceMjpeg(DeviceInfo dev)
                 "t=0 0\r\n" +
                 $"m=video {dev.MjpegRelayPort} RTP/AVP 96\r\n" +
                 "a=rtpmap:96 H264/90000\r\n" +
-                "a=fmtp:96 packetization-mode=1\r\n");
+                mjpegSpropLine);
 
             // analyzeduration 4s: garante receber pelo menos 1 IDR (Android envia a cada 2s)
             var psi = new ProcessStartInfo(ffmpegExe,
@@ -1181,11 +1262,22 @@ void StartDeviceMjpeg(DeviceInfo dev)
             dev.MjpegFfmpegProc = proc;
             Console.WriteLine($"[mjpeg] {dev.Name}: FFmpeg iniciado porta {dev.MjpegRelayPort}");
 
-            // Log primeiras 30 linhas de stderr para diagnóstico
+            // Ask Android to send a fresh IDR (with inline SPS+PPS) so FFmpeg receives parameter sets during probe phase
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(300);
+                if (dev.PreviewActive && dev.EndPoint != null)
+                {
+                    await SendUdp(dev.EndPoint, new { type = "force_idr" });
+                    Console.WriteLine($"  [mjpeg] {dev.Name}: force_idr sent");
+                }
+            });
+
+            // Drain stderr continuamente — limite causa deadlock quando pipe enche
             _ = Task.Run(async () =>
             {
                 int n = 0;
-                try { while (n++ < 30 && await proc.StandardError.ReadLineAsync() is string line) Console.WriteLine($"[mjpeg:{dev.Name}] {line}"); }
+                try { while (await proc.StandardError.ReadLineAsync() is string line) { if (n++ < 60) Console.WriteLine($"[mjpeg:{dev.Name}] {line}"); } }
                 catch { }
             });
 
@@ -1403,6 +1495,9 @@ class DeviceInfo
     public string PreviewStatus { get; set; } = "";
     public string PreviewError { get; set; } = "";
     public long LastPreviewRequestTs { get; set; }
+    // H264 parameter sets cached from RTP relay — injected into SDP so FFmpeg probes successfully
+    public byte[]? CachedSps { get; set; }
+    public byte[]? CachedPps { get; set; }
     // MJPEG relay (per-device FFmpeg → JPEG frames → HTTP multipart)
     public Process? MjpegFfmpegProc { get; set; }
     public byte[]? LatestJpegFrame { get; set; }

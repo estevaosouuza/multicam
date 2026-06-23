@@ -137,12 +137,18 @@
                             </StackPanel>
                             <Image x:Name="ImgTile0" Visibility="Collapsed" Stretch="UniformToFill"
                                    RenderOptions.BitmapScalingMode="LowQuality"/>
-                            <!-- Label "PROGRAMA" quando ativa -->
                             <Border x:Name="Tile0PgmBadge" Background="#CC0000" Padding="6,2"
                                     HorizontalAlignment="Left" VerticalAlignment="Top"
                                     Margin="6" CornerRadius="3" Visibility="Collapsed">
                                 <TextBlock Text="● PROGRAMA" Foreground="White" FontSize="10" FontWeight="Bold"/>
                             </Border>
+                            <Button x:Name="BtnPreview0" Content="👁 Preview"
+                                    HorizontalAlignment="Right" VerticalAlignment="Top"
+                                    Margin="0,5,5,0" Height="20" Padding="5,0" FontSize="9"
+                                    Background="#0D1B2A" Foreground="#444444"
+                                    BorderBrush="#1A2A3A" BorderThickness="1" Cursor="Hand"
+                                    Click="BtnPreview0_Click" Panel.ZIndex="10"
+                                    ToolTip="Ativar/desativar preview ao vivo (economiza memória quando desativado)"/>
                         </Grid>
                         <Border Grid.Row="1" Background="#07121E" BorderBrush="#0D1B2A" BorderThickness="0,1,0,0" Padding="10,0"
                                 Cursor="Hand" MouseLeftButtonDown="Tile0_Click"
@@ -186,6 +192,13 @@
                                     Margin="6" CornerRadius="3" Visibility="Collapsed">
                                 <TextBlock Text="● PROGRAMA" Foreground="White" FontSize="10" FontWeight="Bold"/>
                             </Border>
+                            <Button x:Name="BtnPreview1" Content="👁 Preview"
+                                    HorizontalAlignment="Right" VerticalAlignment="Top"
+                                    Margin="0,5,5,0" Height="20" Padding="5,0" FontSize="9"
+                                    Background="#0D1B2A" Foreground="#444444"
+                                    BorderBrush="#1A2A3A" BorderThickness="1" Cursor="Hand"
+                                    Click="BtnPreview1_Click" Panel.ZIndex="10"
+                                    ToolTip="Ativar/desativar preview ao vivo"/>
                         </Grid>
                         <Border Grid.Row="1" Background="#07121E" BorderBrush="#0D1B2A" BorderThickness="0,1,0,0" Padding="10,0"
                                 Cursor="Hand" MouseLeftButtonDown="Tile1_Click"
@@ -229,6 +242,13 @@
                                     Margin="6" CornerRadius="3" Visibility="Collapsed">
                                 <TextBlock Text="● PROGRAMA" Foreground="White" FontSize="10" FontWeight="Bold"/>
                             </Border>
+                            <Button x:Name="BtnPreview2" Content="👁 Preview"
+                                    HorizontalAlignment="Right" VerticalAlignment="Top"
+                                    Margin="0,5,5,0" Height="20" Padding="5,0" FontSize="9"
+                                    Background="#0D1B2A" Foreground="#444444"
+                                    BorderBrush="#1A2A3A" BorderThickness="1" Cursor="Hand"
+                                    Click="BtnPreview2_Click" Panel.ZIndex="10"
+                                    ToolTip="Ativar/desativar preview ao vivo"/>
                         </Grid>
                         <Border Grid.Row="1" Background="#07121E" BorderBrush="#0D1B2A" BorderThickness="0,1,0,0" Padding="10,0"
                                 Cursor="Hand" MouseLeftButtonDown="Tile2_Click"
@@ -272,6 +292,13 @@
                                     Margin="6" CornerRadius="3" Visibility="Collapsed">
                                 <TextBlock Text="● PROGRAMA" Foreground="White" FontSize="10" FontWeight="Bold"/>
                             </Border>
+                            <Button x:Name="BtnPreview3" Content="👁 Preview"
+                                    HorizontalAlignment="Right" VerticalAlignment="Top"
+                                    Margin="0,5,5,0" Height="20" Padding="5,0" FontSize="9"
+                                    Background="#0D1B2A" Foreground="#444444"
+                                    BorderBrush="#1A2A3A" BorderThickness="1" Cursor="Hand"
+                                    Click="BtnPreview3_Click" Panel.ZIndex="10"
+                                    ToolTip="Ativar/desativar preview ao vivo"/>
                         </Grid>
                         <Border Grid.Row="1" Background="#07121E" BorderBrush="#0D1B2A" BorderThickness="0,1,0,0" Padding="10,0"
                                 Cursor="Hand" MouseLeftButtonDown="Tile3_Click"
@@ -376,11 +403,22 @@
                         <Border Background="#0F2035" BorderBrush="#1A2A3A" BorderThickness="1"
                                 CornerRadius="4" Padding="10,8" Margin="0,0,0,4">
                             <StackPanel>
-                                <ComboBox x:Name="CbLocalCamIndex" Height="26" FontSize="10"
-                                          Background="#080F18" Foreground="#AAAAAA"
-                                          BorderBrush="#1A2A3A" Margin="0,0,0,6">
-                                    <ComboBoxItem Content="Detectando webcams..." IsSelected="True"/>
-                                </ComboBox>
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="30"/>
+                                    </Grid.ColumnDefinitions>
+                                    <ComboBox x:Name="CbLocalCamIndex" Grid.Column="0" Height="26" FontSize="10"
+                                              Background="#080F18" Foreground="#AAAAAA"
+                                              BorderBrush="#1A2A3A" Margin="0,0,4,0">
+                                        <ComboBoxItem Content="Detectando webcams..." IsSelected="True"/>
+                                    </ComboBox>
+                                    <Button x:Name="BtnRefreshCams" Grid.Column="1" Content="↺"
+                                            Height="26" FontSize="13" Background="#0F2035"
+                                            Foreground="#666" BorderBrush="#1A2A3A" BorderThickness="1"
+                                            Cursor="Hand" Click="BtnRefreshCams_Click"
+                                            ToolTip="Redetectar webcams"/>
+                                </Grid>
                                 <Button x:Name="BtnLocalCamProgram"
                                         Content="📡  Colocar ao vivo (OBS)"
                                         Style="{StaticResource ToolBtn}" Height="30" FontSize="10"
