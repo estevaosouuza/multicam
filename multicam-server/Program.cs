@@ -1115,7 +1115,7 @@ void ManageProgramMpegts()
 
         if (programMpegtsProc != null)
         {
-            try { programMpegtsProc.Kill(true); programMpegtsProc.WaitForExit(1000); } catch { }
+            try { programMpegtsProc.Kill(true); } catch { } // non-blocking — port released after a few ms
             programMpegtsProc = null;
         }
 
@@ -1130,6 +1130,10 @@ void ManageProgramMpegts()
             var captured = pgmDevice;
             while (captured.TallyState == "program" && captured.PreviewActive && programMpegtsLoopVersion == myLoopVersion)
             {
+                // Brief pause so OS releases the UDP relay port from the previous FFmpeg process
+                await Task.Delay(300);
+                if (programMpegtsLoopVersion != myLoopVersion) break;
+
                 // Wait for SPS/PPS to be sniffed from relay (up to 8s) before writing SDP
                 for (int w = 0; w < 80 && (captured.CachedSps == null || captured.CachedPps == null) && captured.PreviewActive; w++)
                     await Task.Delay(100);
@@ -1191,8 +1195,7 @@ void ManageProgramMpegts()
 
                 if (programMpegtsProc == proc) programMpegtsProc = null;
                 Console.WriteLine($"[program-mpegts] exited (code {proc.ExitCode}) — restarting in 2s if still program");
-                await Task.Delay(500); // give OS time to release UDP port binding
-                await Task.Delay(1500);
+                await Task.Delay(2000);
             }
         });
     }
@@ -1205,13 +1208,22 @@ void ManageProgramMpegts()
 // ─── MJPEG relay per device — loop de restart automático ──────────────────────
 void StartDeviceMjpeg(DeviceInfo dev)
 {
-    // Avoid starting a second loop if already running
-    if (dev.MjpegFfmpegProc != null && !dev.MjpegFfmpegProc.HasExited) return;
+    // Kill existing process and invalidate any older loop before starting a new one
+    if (dev.MjpegFfmpegProc != null && !dev.MjpegFfmpegProc.HasExited)
+    {
+        try { dev.MjpegFfmpegProc.Kill(true); } catch { } // non-blocking
+        dev.MjpegFfmpegProc = null;
+    }
+    var myVersion = ++dev.MjpegLoopVersion;
 
     _ = Task.Run(async () =>
     {
-        while (dev.PreviewActive)
+        while (dev.PreviewActive && dev.MjpegLoopVersion == myVersion)
         {
+            // Brief pause so OS releases the UDP relay port from any previous FFmpeg process
+            await Task.Delay(300);
+            if (dev.MjpegLoopVersion != myVersion) break;
+
             // Aguarda SPS/PPS serem capturados no relay (até 8s) antes de iniciar FFmpeg
             for (int w = 0; w < 80 && (dev.CachedSps == null || dev.CachedPps == null) && dev.PreviewActive; w++)
                 await Task.Delay(100);
@@ -1234,11 +1246,11 @@ void StartDeviceMjpeg(DeviceInfo dev)
                 "a=rtpmap:96 H264/90000\r\n" +
                 mjpegSpropLine);
 
-            // analyzeduration 4s: garante receber pelo menos 1 IDR (Android envia a cada 2s)
+            // analyzeduration 10s: garante receber SPS/PPS + IDR antes de iniciar mux
             var psi = new ProcessStartInfo(ffmpegExe,
-                $"-y -fflags +discardcorrupt+nobuffer -flags low_delay " +
+                $"-y -fflags +nobuffer -flags low_delay " +
                 $"-protocol_whitelist file,udp,rtp " +
-                $"-analyzeduration 4000000 -probesize 1000000 " +
+                $"-analyzeduration 10000000 -probesize 2000000 " +
                 $"-i \"{sdpPath}\" " +
                 $"-vf fps=5,scale=640:360 -c:v mjpeg -q:v 8 -an -f image2pipe -")
             {
@@ -1334,7 +1346,8 @@ void StartDeviceMjpeg(DeviceInfo dev)
                 Console.WriteLine($"[mjpeg] {dev.Name}: FFmpeg parou (exit {proc.ExitCode}) — reiniciando em 2s");
             }
 
-            if (dev.PreviewActive) await Task.Delay(2000);
+            if (dev.PreviewActive && dev.MjpegLoopVersion == myVersion)
+                await Task.Delay(2000);
         }
     });
 }
@@ -1500,6 +1513,7 @@ class DeviceInfo
     public byte[]? CachedPps { get; set; }
     // MJPEG relay (per-device FFmpeg → JPEG frames → HTTP multipart)
     public Process? MjpegFfmpegProc { get; set; }
+    public int MjpegLoopVersion { get; set; }
     public byte[]? LatestJpegFrame { get; set; }
     public List<ChannelWriter<byte[]>> JpegSubscribers { get; } = new();
     public object JpegSubscriberLock { get; } = new();

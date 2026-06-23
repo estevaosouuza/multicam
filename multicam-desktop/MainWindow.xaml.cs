@@ -823,11 +823,13 @@ public partial class MainWindow : Window
 
         try
         {
-            // H264 → MPEG-TS tee: port 7000 (OBS) + port 7001 (browser /live)
+            // H264 → MPEG-TS dual output: port 7000 (OBS) + port 7001 (browser /live)
+            // Tee muxer [f=mpegts]url syntax is broken on Windows — use two separate maps
             var ffArgs = $"-y -rtbufsize 100M -f dshow -i video=\"{camName}\" " +
                          $"-c:v libx264 -preset ultrafast -tune zerolatency " +
                          $"-b:v 2000k -maxrate 2000k -bufsize 4000k -g 30 -pix_fmt yuv420p -an " +
-                         $"-f tee \"[f=mpegts]udp://127.0.0.1:7000|[f=mpegts]udp://127.0.0.1:{LivePreviewPort}\"";
+                         $"-map 0:v -f mpegts \"udp://127.0.0.1:7000?pkt_size=1316\" " +
+                         $"-map 0:v -f mpegts \"udp://127.0.0.1:{LivePreviewPort}?pkt_size=1316\"";
 
             var psi = new ProcessStartInfo(_ffmpegExe, ffArgs)
             {
