@@ -277,7 +277,7 @@ class MainActivity : AppCompatActivity() {
         // ── Mirror toggle ──
         btnMirror.setOnClickListener {
             mirrorEnabled = !mirrorEnabled
-            multicamService?.setUserMirror(mirrorEnabled)
+            multicamService?.applyMirror(mirrorEnabled)
             applyButtonActive(btnMirror, mirrorEnabled, "Espelhar")
             // Retrigger transform imediatamente via serviço (vai fazer broadcast rotation_update/mirror_update)
             val svc = multicamService ?: return@setOnClickListener
@@ -289,7 +289,7 @@ class MainActivity : AppCompatActivity() {
         btnRotation.setOnClickListener {
             val svc = multicamService ?: return@setOnClickListener
             val next = (svc.userRotation + 90) % 360
-            svc.setUserRotation(next)
+            svc.applyRotation(next)
             btnRotation.text = "${next}°"
         }
 

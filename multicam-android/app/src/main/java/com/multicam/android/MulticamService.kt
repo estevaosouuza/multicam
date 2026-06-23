@@ -979,7 +979,7 @@ class MulticamService : LifecycleService() {
         scope.launch { applyLiveCapture() }
     }
 
-    fun setUserRotation(degrees: Int) {
+    fun applyRotation(degrees: Int) {
         userRotation = degrees
         if (encWidthForTexture > 0) {
             broadcast(ACTION_PREVIEW,
@@ -992,7 +992,7 @@ class MulticamService : LifecycleService() {
         }
     }
 
-    fun setUserMirror(mirror: Boolean) {
+    fun applyMirror(mirror: Boolean) {
         userMirror = mirror
         if (encWidthForTexture > 0) {
             broadcast(ACTION_PREVIEW,
