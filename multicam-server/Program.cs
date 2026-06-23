@@ -471,6 +471,42 @@ _ = Task.Run(async () =>
                     await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "device_update", device = DeviceSnapshot(dev) }));
                 }
             }
+            else if (type == "request_program")
+            {
+                // Dispositivo pediu para ir ao ar (botão "IR AO VIVO" no app)
+                var devId = root.TryGetProperty("device_id", out var dv) ? dv.GetString() : null;
+                if (devId != null && devices.TryGetValue(devId, out var reqDev) && reqDev.EndPoint != null)
+                {
+                    // Rebaixa câmera atual de program para preview
+                    foreach (var d in devices.Values)
+                    {
+                        if (d.TallyState == "program" && d.Id != devId && d.EndPoint != null)
+                        {
+                            d.TallyState = "preview";
+                            await SendUdp(d.EndPoint, new { type = "tally", state = "preview" });
+                            await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "tally_update", device_id = d.Id, state = "preview" }));
+                        }
+                    }
+                    reqDev.TallyState = "program";
+                    await SendUdp(reqDev.EndPoint, new { type = "tally", state = "program" });
+                    ManageProgramMpegts();
+                    await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "tally_update", device_id = reqDev.Id, state = "program" }));
+                    Console.WriteLine($"[program] {reqDev.Name}: foi ao ar via botão do dispositivo");
+                }
+            }
+            else if (type == "release_program")
+            {
+                // Dispositivo pediu para sair do ar (botão "SAIR DO AR" no app)
+                var devId = root.TryGetProperty("device_id", out var dv) ? dv.GetString() : null;
+                if (devId != null && devices.TryGetValue(devId, out var relDev) && relDev.TallyState == "program" && relDev.EndPoint != null)
+                {
+                    relDev.TallyState = "preview";
+                    await SendUdp(relDev.EndPoint, new { type = "tally", state = "preview" });
+                    ManageProgramMpegts();
+                    await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "tally_update", device_id = relDev.Id, state = "preview" }));
+                    Console.WriteLine($"[program] {relDev.Name}: saiu do ar via botão do dispositivo");
+                }
+            }
             else
             {
                 Console.WriteLine($"[udp] type={type} from {remoteEP}");

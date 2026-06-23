@@ -35,6 +35,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONObject
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import android.graphics.Rect
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -70,6 +71,11 @@ class MulticamService : LifecycleService() {
         const val EXTRA_SENSOR_ORIENTATION = "sensor_orientation"
         const val EXTRA_ENC_W = "enc_w"
         const val EXTRA_ENC_H = "enc_h"
+
+        const val ACTION_CAMERA_PARAMS = "com.multicam.android.CAMERA_PARAMS"
+        const val EXTRA_MAX_ZOOM = "max_zoom"
+        const val EXTRA_EXP_MIN = "exp_min"
+        const val EXTRA_EXP_MAX = "exp_max"
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + Job())
@@ -110,6 +116,18 @@ class MulticamService : LifecycleService() {
     @Volatile var encWidthForTexture = 0
     @Volatile var encHeightForTexture = 0
     @Volatile var lastSensorOrientation = 90
+
+    // ─── Camera controls (ISP-level, sem overhead de encoding) ───────────────
+    @Volatile var userZoom = 1.0f
+    @Volatile var userExposureCompensation = 0
+    @Volatile var userRotation = 0      // 0, 90, 180, 270 — só afeta TextureView local
+    @Volatile var userMirror = false    // só afeta TextureView local
+
+    // ─── Sessão ativa para atualizações em tempo real (zoom, exposição) ──────
+    @Volatile private var activeCaptureSession: CameraCaptureSession? = null
+    @Volatile private var activeCaptureBuilder: CaptureRequest.Builder? = null
+    @Volatile private var activeCameraId: String? = null
+    @Volatile private var activeCameraManager: CameraManager? = null
 
     // ─── Camera selection ─────────────────────────────────────────────────────
     @Volatile var currentCameraFacing = android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
@@ -356,6 +374,8 @@ class MulticamService : LifecycleService() {
                 put("codecs", org.json.JSONArray(listOf("h264")))
                 put("preview_status", previewStatus)
                 if (previewError.isNotEmpty()) put("preview_error", previewError)
+                put("rotation", userRotation)
+                put("mirror", userMirror)
                 put("timestamp", System.currentTimeMillis())
             }
             val data = jo.toString().toByteArray(StandardCharsets.UTF_8)
@@ -512,12 +532,25 @@ class MulticamService : LifecycleService() {
             sendStatusUpdate(serverIp, "encoder_ready")
 
             camera = openCameraDevice(cameraManager, cameraId)
-            val sensorOrientation = try {
-                cameraManager.getCameraCharacteristics(cameraId)
-                    .get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-            } catch (_: Exception) { 90 }
+            val characteristics = try { cameraManager.getCameraCharacteristics(cameraId) } catch (_: Exception) { null }
+            val sensorOrientation = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             lastSensorOrientation = sensorOrientation
             sendStatusUpdate(serverIp, "camera_opened")
+
+            // Expõe limites reais de zoom e exposição para os sliders da UI
+            val aeRange = characteristics?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            val expMin = aeRange?.lower ?: -4
+            val expMax = aeRange?.upper ?: 4
+            val maxZoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                characteristics?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.upper?.toFloat() ?: 8f
+            } else {
+                (characteristics?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f).toFloat()
+            }
+            broadcast(ACTION_CAMERA_PARAMS,
+                EXTRA_MAX_ZOOM to maxZoom.toString(),
+                EXTRA_EXP_MIN to expMin.toString(),
+                EXTRA_EXP_MAX to expMax.toString()
+            )
 
             // ── Snapshot pattern: currentDisplaySurf é capturado no momento
             // da criação da sessão e repassado para buildRequest, garantindo
@@ -528,14 +561,20 @@ class MulticamService : LifecycleService() {
             fun buildSurfaces(disp: Surface?) =
                 mutableListOf(encoderSurface).also { if (disp != null) it.add(disp) }
 
-            fun buildRequest(disp: Surface?) =
+            fun buildRequestBuilder(disp: Surface?): CaptureRequest.Builder =
                 camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                     addTarget(encoderSurface)
                     if (disp != null) addTarget(disp)
-                }.build()
+                    applyZoomAndExposure(this, cameraManager, cameraId)
+                }
 
             session = createCaptureSession(camera, buildSurfaces(currentDisplaySurf))
-            session.setRepeatingRequest(buildRequest(currentDisplaySurf), null, Handler(Looper.getMainLooper()))
+            var captureBuilder = buildRequestBuilder(currentDisplaySurf)
+            activeCaptureSession = session
+            activeCaptureBuilder = captureBuilder
+            activeCameraId = cameraId
+            activeCameraManager = cameraManager
+            session.setRepeatingRequest(captureBuilder.build(), null, Handler(Looper.getMainLooper()))
 
             previewStatus = "camera_streaming"
             sendStatusUpdate(serverIp, "camera_streaming")
@@ -563,7 +602,10 @@ class MulticamService : LifecycleService() {
                         currentDisplaySurf = newDisplaySurf
                         try { session?.stopRepeating(); session?.close() } catch (_: Exception) {}
                         session = createCaptureSession(camera, buildSurfaces(currentDisplaySurf))
-                        session.setRepeatingRequest(buildRequest(currentDisplaySurf), null, Handler(Looper.getMainLooper()))
+                        captureBuilder = buildRequestBuilder(currentDisplaySurf)
+                        activeCaptureSession = session
+                        activeCaptureBuilder = captureBuilder
+                        session.setRepeatingRequest(captureBuilder.build(), null, Handler(Looper.getMainLooper()))
                         Log.i(TAG, "session rebuilt — displaySurf=${currentDisplaySurf != null}")
                     }
                 }
@@ -605,6 +647,10 @@ class MulticamService : LifecycleService() {
             sendStatusUpdate(serverIp, "error", previewError)
             Log.e(TAG, "preview stream error: ${ex.message}", ex)
         } finally {
+            activeCaptureSession = null
+            activeCaptureBuilder = null
+            activeCameraId = null
+            activeCameraManager = null
             previewEncoderRunning = false
             previewCodec = null
             synchronized(this) { encWidthForTexture = 0; encHeightForTexture = 0 }
@@ -885,5 +931,116 @@ class MulticamService : LifecycleService() {
         val intent = Intent(action).setPackage(packageName)
         extras.forEach { (k, v) -> intent.putExtra(k, v) }
         sendBroadcast(intent)
+    }
+
+    // ─── Camera controls (ISP-level, zero overhead de encoding) ─────────────
+
+    private fun applyZoomAndExposure(builder: CaptureRequest.Builder, cameraManager: CameraManager, cameraId: String) {
+        if (userZoom > 1.0f) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, userZoom)
+                } else {
+                    val chars = cameraManager.getCameraCharacteristics(cameraId)
+                    val sensorRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                    if (sensorRect != null) {
+                        val cropW = (sensorRect.width() / userZoom).toInt().coerceAtLeast(1)
+                        val cropH = (sensorRect.height() / userZoom).toInt().coerceAtLeast(1)
+                        val cropX = (sensorRect.width() - cropW) / 2
+                        val cropY = (sensorRect.height() - cropH) / 2
+                        builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(cropX, cropY, cropX + cropW, cropY + cropH))
+                    }
+                }
+            } catch (e: Exception) { Log.w(TAG, "applyZoom: ${e.message}") }
+        }
+        if (userExposureCompensation != 0) {
+            try { builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, userExposureCompensation) }
+            catch (e: Exception) { Log.w(TAG, "applyExposure: ${e.message}") }
+        }
+    }
+
+    fun applyLiveCapture() {
+        val builder = activeCaptureBuilder ?: return
+        val session = activeCaptureSession ?: return
+        val camId = activeCameraId ?: return
+        val camManager = activeCameraManager ?: return
+        applyZoomAndExposure(builder, camManager, camId)
+        try { session.setRepeatingRequest(builder.build(), null, Handler(Looper.getMainLooper())) }
+        catch (e: Exception) { Log.w(TAG, "applyLiveCapture: ${e.message}") }
+    }
+
+    fun setZoom(zoom: Float) {
+        userZoom = zoom.coerceIn(1.0f, 20.0f)
+        scope.launch { applyLiveCapture() }
+    }
+
+    fun setExposureCompensation(steps: Int) {
+        userExposureCompensation = steps
+        scope.launch { applyLiveCapture() }
+    }
+
+    fun setUserRotation(degrees: Int) {
+        userRotation = degrees
+        if (encWidthForTexture > 0) {
+            broadcast(ACTION_PREVIEW,
+                EXTRA_PREVIEW_STATUS to "rotation_update",
+                EXTRA_PREVIEW_DETAIL to degrees.toString(),
+                EXTRA_SENSOR_ORIENTATION to lastSensorOrientation.toString(),
+                EXTRA_ENC_W to encWidthForTexture.toString(),
+                EXTRA_ENC_H to encHeightForTexture.toString()
+            )
+        }
+    }
+
+    fun setUserMirror(mirror: Boolean) {
+        userMirror = mirror
+        if (encWidthForTexture > 0) {
+            broadcast(ACTION_PREVIEW,
+                EXTRA_PREVIEW_STATUS to "mirror_update",
+                EXTRA_PREVIEW_DETAIL to mirror.toString(),
+                EXTRA_SENSOR_ORIENTATION to lastSensorOrientation.toString(),
+                EXTRA_ENC_W to encWidthForTexture.toString(),
+                EXTRA_ENC_H to encHeightForTexture.toString()
+            )
+        }
+    }
+
+    fun setResolutionFps(resolution: String, fps: Int) {
+        val params = lastPreviewParams ?: return
+        scope.launch {
+            stopPreviewStream()
+            delay(500)
+            startPreviewStream(params.serverIp, params.port, resolution, fps, params.bitrate)
+        }
+    }
+
+    private fun sendUdpToServer(jo: JSONObject) {
+        val srvAddr = serverAddress ?: return
+        try {
+            val data = jo.toString().toByteArray(StandardCharsets.UTF_8)
+            DatagramSocket().use { sock ->
+                sock.send(DatagramPacket(data, data.size, srvAddr, DISCOVERY_PORT))
+            }
+        } catch (ex: Exception) {
+            Log.w(TAG, "sendUdpToServer: ${ex.message}")
+        }
+    }
+
+    fun requestGoLive() {
+        scope.launch {
+            sendUdpToServer(JSONObject().apply {
+                put("type", "request_program")
+                put("device_id", deviceId)
+            })
+        }
+    }
+
+    fun requestReleaseLive() {
+        scope.launch {
+            sendUdpToServer(JSONObject().apply {
+                put("type", "release_program")
+                put("device_id", deviceId)
+            })
+        }
     }
 }
