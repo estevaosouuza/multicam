@@ -87,6 +87,7 @@ class MulticamService : LifecycleService() {
 
     @Volatile private var running = false
     @Volatile private var serverAddress: InetAddress? = null
+    @Volatile private var localIp: String = ""
 
     @Volatile private var previewEncoderRunning = false
     @Volatile private var previewServerIp: String? = null
@@ -224,6 +225,7 @@ class MulticamService : LifecycleService() {
             socket.broadcast = true
 
             val ip = getLocalIp()
+            localIp = ip
             updateNotification("Ativo — $ip")
             broadcast(ACTION_STATUS, EXTRA_STATUS to "Ativo", EXTRA_IP to ip)
 
@@ -350,6 +352,12 @@ class MulticamService : LifecycleService() {
                     }
                 }
 
+                "discover" -> {
+                    // Server initiated discovery (bypass router broadcast filtering)
+                    sendAnnounce(socket, localIp, packet.address)
+                    Log.i(TAG, "discover from $senderIp — unicast announce sent")
+                }
+
                 "command" -> Log.i(TAG, "command: ${jo.optString("action")}")
 
                 else -> Log.v(TAG, "unknown type=$type from $senderIp")
@@ -359,7 +367,7 @@ class MulticamService : LifecycleService() {
         }
     }
 
-    private fun sendAnnounce(socket: DatagramSocket, ip: String) {
+    private fun sendAnnounce(socket: DatagramSocket, ip: String, dest: InetAddress? = null) {
         try {
             val jo = JSONObject().apply {
                 put("type", "announce")
@@ -379,7 +387,8 @@ class MulticamService : LifecycleService() {
                 put("timestamp", System.currentTimeMillis())
             }
             val data = jo.toString().toByteArray(StandardCharsets.UTF_8)
-            socket.send(DatagramPacket(data, data.size, InetAddress.getByName("255.255.255.255"), DISCOVERY_PORT))
+            val target = dest ?: InetAddress.getByName("255.255.255.255")
+            socket.send(DatagramPacket(data, data.size, target, DISCOVERY_PORT))
         } catch (ex: Exception) {
             Log.w(TAG, "announce error: ${ex.message}")
         }
@@ -754,7 +763,7 @@ class MulticamService : LifecycleService() {
             val format = MediaFormat.createVideoFormat("video/avc", width, height).apply {
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 // Inline SPS+PPS before every IDR — decoders joining mid-stream (FFmpeg relay) can decode without seeing stream start
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

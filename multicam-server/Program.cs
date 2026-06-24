@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.NetworkInformation;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -27,8 +28,19 @@ var previewPortLock = new object();
 Process? programMpegtsProc = null;
 int programMpegtsRelayPort = 0;
 int programMpegtsLoopVersion = 0;
+bool syncEnabled = true;
+int syncJitterMarginMs = 30;
 
 int AllocPreviewPort() { lock (previewPortLock) { return nextPreviewPort++; } }
+
+void RecalcSyncHolds()
+{
+    if (!syncEnabled || devices.IsEmpty) return;
+    var maxOneWay = devices.Values.Max(d => d.RttMs / 2.0);
+    var totalBuffer = maxOneWay + syncJitterMarginMs;
+    foreach (var d in devices.Values)
+        d.SyncHoldMs = Math.Max(0, (int)(totalBuffer - d.RttMs / 2.0));
+}
 
 InitializeDatabase(recordingsDb);
 
@@ -139,6 +151,37 @@ async Task StartClockSync(DeviceInfo device, int rounds = 5)
     }
 }
 
+async Task SubnetDiscover()
+{
+    // Find the local IPv4 address on a non-loopback interface
+    var localIp = NetworkInterface.GetAllNetworkInterfaces()
+        .Where(ni => ni.OperationalStatus == OperationalStatus.Up
+                  && ni.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+        .SelectMany(ni => ni.GetIPProperties().UnicastAddresses)
+        .Where(ua => ua.Address.AddressFamily == AddressFamily.InterNetwork
+                  && !IPAddress.IsLoopback(ua.Address)
+                  && ua.Address.ToString().StartsWith("192.168."))
+        .Select(ua => ua.Address)
+        .FirstOrDefault();
+
+    if (localIp == null) return;
+
+    var bytes = localIp.GetAddressBytes();
+    var discoverMsg = Encoding.UTF8.GetBytes(
+        JsonSerializer.Serialize(new { type = "discover", server_ip = localIp.ToString() }));
+
+    using var sender = new UdpClient();
+    int sent = 0;
+    for (int i = 1; i < 255; i++)
+    {
+        if (bytes[3] == i) continue;
+        var target = new IPEndPoint(new IPAddress(new[] { bytes[0], bytes[1], bytes[2], (byte)i }), DiscoveryPort);
+        try { await sender.SendAsync(discoverMsg, discoverMsg.Length, target); sent++; } catch { }
+        if (i % 64 == 0) await Task.Delay(1); // yield briefly every 64 packets
+    }
+    Console.WriteLine($"[discover] subnet scan {bytes[0]}.{bytes[1]}.{bytes[2]}.1-254 — {sent} probes sent");
+}
+
 object DeviceSnapshot(DeviceInfo d) => new
 {
     d.Id, d.Name,
@@ -147,11 +190,23 @@ object DeviceSnapshot(DeviceInfo d) => new
     d.Offset, d.LastSeen,
     d.TallyState, d.PreviewPort, d.RelayPort, d.PreviewActive,
     packets_recv = d.PacketsRecv, packets_lost = d.PacketsLost, jitter_ms = Math.Round(d.JitterMs, 2),
-    preview_status = d.PreviewStatus, preview_error = d.PreviewError
+    preview_status = d.PreviewStatus, preview_error = d.PreviewError,
+    sync_hold_ms = syncEnabled ? d.SyncHoldMs : 0
 };
 
 Console.WriteLine("multicam-server — UDP discovery + clock-sync + WebSocket + REST");
 Console.WriteLine($"UDP discovery on port {DiscoveryPort}");
+
+// Subnet scan loop: bypass routers that block WiFi client broadcasts
+_ = Task.Run(async () =>
+{
+    await Task.Delay(2000); // wait for server to finish starting
+    while (true)
+    {
+        await SubnetDiscover();
+        await Task.Delay(TimeSpan.FromSeconds(30));
+    }
+});
 
 // ─── UDP receiver ──────────────────────────────────────────────────────────────
 _ = Task.Run(async () =>
@@ -211,11 +266,12 @@ _ = Task.Run(async () =>
                         var previewSocket = new UdpClient(device.PreviewPort);
                         device.PreviewSocket = previewSocket;
                         var capturedDevice = device;
+                        var syncChan = Channel.CreateBounded<(byte[] buf, long forwardAt)>(
+                            new BoundedChannelOptions(2000) { FullMode = BoundedChannelFullMode.DropOldest });
+
+                        // RECEIVE task: fast path — sniff SPS/PPS, enqueue with timed forward target
                         _ = Task.Run(async () =>
                         {
-                            var relayEP    = new IPEndPoint(IPAddress.Loopback, capturedDevice.RelayPort);
-                            var mjpegEP    = new IPEndPoint(IPAddress.Loopback, capturedDevice.MjpegRelayPort);
-                            var relaySocket = new UdpClient();
                             try
                             {
                                 while (capturedDevice.PreviewActive)
@@ -312,12 +368,32 @@ _ = Task.Run(async () =>
                                             catch { }
                                         }
                                     }
+                                    var buf = r.Buffer.ToArray();
+                                    var holdMs = syncEnabled ? capturedDevice.SyncHoldMs : 0;
+                                    var forwardAt = pktTs + holdMs;
+                                    await syncChan.Writer.WriteAsync((buf, forwardAt));
+                                }
+                            }
+                            catch { }
+                            finally { syncChan.Writer.TryComplete(); }
+                        });
+
+                        // DISPATCH task: waits until forwardAt then sends — equalises arrival at OBS
+                        _ = Task.Run(async () =>
+                        {
+                            var relayEP = new IPEndPoint(IPAddress.Loopback, capturedDevice.RelayPort);
+                            var mjpegEP = new IPEndPoint(IPAddress.Loopback, capturedDevice.MjpegRelayPort);
+                            var relaySocket = new UdpClient();
+                            try
+                            {
+                                await foreach (var (buf, forwardAt) in syncChan.Reader.ReadAllAsync())
+                                {
+                                    var delay = (int)(forwardAt - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                                    if (delay > 1) await Task.Delay(delay);
                                     // Relay individual (para preview no dashboard)
-                                    try { await relaySocket.SendAsync(r.Buffer, r.Buffer.Length, relayEP); }
-                                    catch { }
+                                    try { await relaySocket.SendAsync(buf, buf.Length, relayEP); } catch { }
                                     // MJPEG relay: sempre envia para a porta MJPEG do device
-                                    try { await relaySocket.SendAsync(r.Buffer, r.Buffer.Length, mjpegEP); }
-                                    catch { }
+                                    try { await relaySocket.SendAsync(buf, buf.Length, mjpegEP); } catch { }
                                     // Program MPEG-TS relay é gerenciado pelo FFmpeg via ManageProgramMpegts()
                                 }
                             }
@@ -398,7 +474,8 @@ _ = Task.Run(async () =>
                         if (device.Offsets.Count > 10) device.Offsets.RemoveAt(0);
                         device.Offset = device.Offsets.Average();
                         device.RttMs = rtt;
-                        Console.WriteLine($"[clock-sync] {device.Name} offset={device.Offset:F1}ms rtt={rtt}ms (samples={device.Offsets.Count})");
+                        RecalcSyncHolds();
+                        Console.WriteLine($"[clock-sync] {device.Name} offset={device.Offset:F1}ms rtt={rtt}ms hold={device.SyncHoldMs}ms (samples={device.Offsets.Count})");
                     }
                 }
             }
@@ -451,6 +528,7 @@ _ = Task.Run(async () =>
                             {
                                 dev.TallyState = "program";
                                 await SendUdp(dev.EndPoint, new { type = "tally", state = "program" });
+                                await SendUdp(dev.EndPoint, new { type = "force_idr" });
                                 ManageProgramMpegts();
                                 await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "tally_update", device_id = dev.Id, state = "program" }));
                                 Console.WriteLine($"  [auto-program] {dev.Name}");
@@ -489,6 +567,7 @@ _ = Task.Run(async () =>
                     }
                     reqDev.TallyState = "program";
                     await SendUdp(reqDev.EndPoint, new { type = "tally", state = "program" });
+                    await SendUdp(reqDev.EndPoint, new { type = "force_idr" });
                     ManageProgramMpegts();
                     await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "tally_update", device_id = reqDev.Id, state = "program" }));
                     Console.WriteLine($"[program] {reqDev.Name}: foi ao ar via botão do dispositivo");
@@ -596,6 +675,37 @@ builder.WebHost.UseUrls("http://0.0.0.0:8080");
 var app = builder.Build();
 app.UseWebSockets();
 
+// ── Sync ──
+app.MapGet("/api/sync", () =>
+{
+    var maxOneWay = devices.IsEmpty ? 0.0 : devices.Values.Max(d => d.RttMs / 2.0);
+    return new
+    {
+        enabled = syncEnabled,
+        jitter_margin_ms = syncJitterMarginMs,
+        effective_buffer_ms = syncEnabled ? (int)(maxOneWay + syncJitterMarginMs) : 0,
+        devices = devices.Values.Select(d => new
+        {
+            d.Id, d.Name,
+            rtt_ms = d.RttMs,
+            one_way_ms = Math.Round(d.RttMs / 2.0, 1),
+            clock_offset_ms = Math.Round(d.Offset, 1),
+            sync_hold_ms = syncEnabled ? d.SyncHoldMs : 0
+        })
+    };
+});
+
+app.MapPost("/api/sync", async (HttpContext ctx) =>
+{
+    using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+    var root = doc.RootElement;
+    if (root.TryGetProperty("enabled", out var en)) syncEnabled = en.GetBoolean();
+    if (root.TryGetProperty("jitter_margin_ms", out var jm)) syncJitterMarginMs = jm.GetInt32();
+    RecalcSyncHolds();
+    Console.WriteLine($"[sync] enabled={syncEnabled} margin={syncJitterMarginMs}ms");
+    return Results.Ok(new { status = "ok", enabled = syncEnabled, jitter_margin_ms = syncJitterMarginMs });
+});
+
 // ── Devices ──
 app.MapGet("/api/devices", () => devices.Values.Select(DeviceSnapshot));
 app.MapGet("/api/devices/telemetry", () => devices.Values.Select(d => new
@@ -644,6 +754,7 @@ app.MapPost("/api/tally", async (HttpContext ctx) =>
     {
         device.TallyState = state;
         await SendUdp(device.EndPoint, new { type = "tally", state });
+        if (state == "program") await SendUdp(device.EndPoint, new { type = "force_idr" });
         ManageProgramMpegts();
         await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "tally_update", device_id = deviceId, state }));
         LogEvent(deviceId, "tally", state);
@@ -955,6 +1066,20 @@ function refresh(){
 }
 refresh();
 setInterval(refresh,3000);
+
+function connectWs(){
+  var ws=new WebSocket('ws://'+location.host+'/ws/control');
+  ws.onmessage=function(e){
+    try{
+      var msg=JSON.parse(e.data);
+      if(msg.type==='tally_update'||msg.type==='device_update'||msg.type==='device_removed'||msg.type==='devices_list')
+        refresh();
+    }catch(ex){}
+  };
+  ws.onclose=function(){setTimeout(connectWs,2000);};
+  ws.onerror=function(){ws.close();};
+}
+connectWs();
 </script>
 </body></html>";
     return Results.Content(html, "text/html; charset=utf-8");
@@ -1337,16 +1462,12 @@ void ManageProgramMpegts()
                 programMpegtsProc = proc;
                 Console.WriteLine($"[program-mpegts] started {captured.Name} relay:{captured.RelayPort} → OBS:{ProgramPort} live:{LivePreviewPort}");
 
-                // Ask Android to send fresh IDR (with inline SPS+PPS) so OBS-bound FFmpeg can decode without seeing stream start
-                _ = Task.Run(async () =>
+                // Ask Android for a fresh IDR immediately — FFmpeg is already probing, IDR should arrive before analyzeduration expires
+                if (captured.PreviewActive && captured.EndPoint != null)
                 {
-                    await Task.Delay(300);
-                    if (captured.PreviewActive && captured.EndPoint != null)
-                    {
-                        await SendUdp(captured.EndPoint, new { type = "force_idr" });
-                        Console.WriteLine($"  [pgm-ffmpeg] {captured.Name}: force_idr sent");
-                    }
-                });
+                    await SendUdp(captured.EndPoint, new { type = "force_idr" });
+                    Console.WriteLine($"  [pgm-ffmpeg] {captured.Name}: force_idr sent");
+                }
 
                 // Drain stderr continuously — not draining causes FFmpeg to deadlock when pipe fills
                 _ = Task.Run(async () =>
@@ -1667,6 +1788,7 @@ class DeviceInfo
     public long LastSeen { get; set; }
     public double Offset { get; set; }
     public long RttMs { get; set; }
+    public int SyncHoldMs { get; set; }
     public List<double> Offsets { get; } = new();
     public int PreviewPort { get; set; }
     public int RelayPort => PreviewPort + 1000;

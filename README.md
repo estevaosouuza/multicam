@@ -13,11 +13,13 @@ Plataforma profissional para produção multicâmera usando celulares Android, w
 | Servidor desktop (Windows) | C# / .NET 9 | MVP funcional |
 | Cliente Android | Kotlin / Camera2 / MediaCodec | MVP funcional |
 | App desktop (tiles de preview) | WPF / .NET 9 | MVP funcional |
-| Protocolo de descoberta | UDP Broadcast (porta 54321) | Implementado |
+| Protocolo de descoberta | UDP unicast subnet scan + broadcast (porta 54321) | Implementado |
 | Canal de controle | WebSocket + REST (porta 8080) | Implementado |
 | Sincronização de relógio | NTP-like sobre UDP | Implementado |
+| Sincronização de vídeo | Buffer por RTT (compensa latência diferente entre câmeras) | Implementado |
 | Preview MJPEG | FFmpeg → HTTP multipart | Implementado |
 | Stream de programa | RTP/H.264 → FFmpeg → OBS | Implementado |
+| Corte suave (OBS) | force_idr ao trocar câmera no ar | Implementado |
 | Tally | UDP unicast | Implementado |
 | Integração OBS | UDP MPEG-TS na porta 7000 | Implementado |
 | Gravação | FFmpeg / MP4 | Implementado |
@@ -29,14 +31,15 @@ Plataforma profissional para produção multicâmera usando celulares Android, w
 
 ```
 1. Abrir o servidor no PC
-2. Abrir o app nos celulares
-3. Todos os dispositivos aparecem automaticamente
-4. Primeira câmera a conectar vira PROGRAM automaticamente
-5. Preview ao vivo aparece nas tiles do desktop
+2. Abrir o app nos celulares e tocar em Iniciar
+3. Servidor encontra câmeras automaticamente (subnet scan unicast)
+4. Primeira câmera a transmitir vira PROGRAM automaticamente
+5. Preview ao vivo aparece nas tiles do desktop (atualização em tempo real via WebSocket)
 6. OBS recebe o stream de programa na porta UDP 7000
+7. Ao trocar de câmera, force_idr é enviado para reduzir o congelamento no OBS
 ```
 
-Sem: login · conta · QR Code · cadastro · digitação de IP · internet
+Sem: login · conta · QR Code · cadastro · internet
 
 ---
 
@@ -55,8 +58,9 @@ Servidor Desktop (Windows)
                 └── Program:7000  ── FFmpeg MPEG-TS → OBS (câmera no ar)
 
 Clientes Android
-        ├─ Announce (a cada 3s)
+        ├─ Announce broadcast + resposta unicast a discover (a cada 3s)
         ├─ Preview RTP contínuo (1080p / 30fps / H.264)
+        ├─ force_idr ao receber comando (corte suave no OBS)
         └─ Tally overlay (vermelho=AO VIVO / verde=PREVIEW)
 ```
 
@@ -125,6 +129,9 @@ dotnet publish -c Release
 
 - **Novo dispositivo conectado:** envia `request_preview` (1080p/30fps) e inicia clock-sync (5 rounds NTP-like)
 - **Auto-program:** se nenhuma câmera está no ar, o primeiro dispositivo a transmitir (`camera_streaming` ou `streaming`) vira PROGRAM automaticamente
+- **Subnet scan:** a cada 30s o servidor varre toda a sub-rede (ex: 192.168.1.1-254) com mensagens `discover` unicast, contornando roteadores que bloqueiam broadcasts WiFi entre clientes
+- **Sync buffer:** após o clock-sync, calcula um `hold_ms` por câmera baseado no RTT para que os frames cheguem ao relay com o mesmo timestamp relativo, compensando latências diferentes entre dispositivos
+- **force_idr ao vivo:** quando uma câmera entra em PROGRAM (via tally, botão do app ou auto-program), o servidor envia `force_idr` imediatamente para que o OBS receba um keyframe sem esperar o próximo intervalo de IDR
 - **MJPEG tiles:** FFmpeg extrai frames a 5fps de cada câmera e serve via HTTP multipart para o app desktop
 - **SPS/PPS sniff:** o relay inspeciona cada pacote RTP para capturar os parâmetros H.264 (SPS/PPS, STAP-A, AVCC) e os injeta no SDP antes de iniciar o FFmpeg
 - **Stream travado:** se um dispositivo para de enviar pacotes por 15s mas mantém status de streaming, o servidor envia `stop_preview` + `request_preview` automaticamente
@@ -223,11 +230,27 @@ cd multicam-android
 // Tally
 { "type": "tally", "state": "program" }   // program | preview | inactive
 
-// Forçar IDR (para ressincronização de decodificador)
+// Forçar IDR (para ressincronização de decodificador — enviado ao vivo para OBS)
 { "type": "force_idr" }
 
 // Parar preview
 { "type": "stop_preview" }
+
+// Descoberta unicast (enviado pelo subnet scan para contornar bloqueio de broadcast)
+{ "type": "discover", "server_ip": "192.168.1.2" }
+```
+
+### Mensagens do cliente → servidor (adicionais)
+
+```jsonc
+// Resposta ao discover — announce unicast direto ao servidor
+{ "type": "announce", ... }   // mesmo formato do announce periódico
+
+// Solicitar ir ao vivo (botão "IR AO VIVO" no app)
+{ "type": "request_program", "device_id": "uuid" }
+
+// Sair do ar
+{ "type": "release_program", "device_id": "uuid" }
 ```
 
 ---
@@ -270,10 +293,12 @@ Servidor                  Cliente
 
 ### V1.0 — MVP (em andamento)
 
-- [x] Descoberta automática (UDP broadcast)
+- [x] Descoberta automática (UDP broadcast + subnet scan unicast)
 - [x] Clock-sync automático
 - [x] Stream H.264 1080p/30fps por câmera
 - [x] Tally UDP (program / preview / inactive)
+- [x] Tally em tempo real no desktop via WebSocket (sem polling)
+- [x] Botão "IR AO VIVO" no app Android (request_program / release_program)
 - [x] MJPEG tiles — preview ao vivo no desktop (5fps)
 - [x] Program MPEG-TS — stream do programa para OBS (porta 7000)
 - [x] Auto-program — primeira câmera a conectar vira PROGRAM
@@ -283,6 +308,9 @@ Servidor                  Cliente
 - [x] WebSocket hub
 - [x] REST API completa
 - [x] App desktop WPF com tiles de preview
+- [x] Sincronização de vídeo entre câmeras (sync buffer por RTT)
+- [x] Corte suave no OBS (force_idr imediato ao trocar câmera)
+- [x] Zoom, exposição, rotação, espelho, resolução e FPS via app
 - [ ] UI de switcher (CUT/AUTO entre câmeras)
 - [ ] OBS WebSocket control
 - [ ] Virtual Camera (saída composta como câmera virtual no Windows)
