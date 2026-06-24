@@ -825,9 +825,14 @@ public partial class MainWindow : Window
         {
             // H264 → MPEG-TS dual output: port 7000 (OBS) + port 7001 (browser /live)
             // Tee muxer [f=mpegts]url syntax is broken on Windows — use two separate maps
-            var ffArgs = $"-y -rtbufsize 100M -f dshow -i video=\"{camName}\" " +
+            // -rtbufsize 1M: keep dshow ring buffer small; 100M fills before FFmpeg reads
+            // -fflags +nobuffer -flags low_delay: flush mpegts packets to UDP immediately
+            // -bufsize 500k: VBV buffer ~0.25s instead of 2s → eliminates encoder latency
+            // -g 15: IDR every 0.5s so OBS can start decoding quickly on connect
+            var ffArgs = $"-y -rtbufsize 1M -f dshow -i video=\"{camName}\" " +
+                         $"-fflags +nobuffer -flags low_delay " +
                          $"-c:v libx264 -preset ultrafast -tune zerolatency " +
-                         $"-b:v 2000k -maxrate 2000k -bufsize 4000k -g 30 -pix_fmt yuv420p -an " +
+                         $"-b:v 2000k -maxrate 2000k -bufsize 500k -g 15 -pix_fmt yuv420p -an " +
                          $"-map 0:v -f mpegts \"udp://127.0.0.1:7000?pkt_size=1316\" " +
                          $"-map 0:v -f mpegts \"udp://127.0.0.1:{LivePreviewPort}?pkt_size=1316\"";
 
@@ -935,7 +940,7 @@ public partial class MainWindow : Window
                     }
                     var media = new Media(_libVLC, "dshow://", FromType.FromLocation);
                     media.AddOption($":dshow-vdev={camName}");
-                    media.AddOption(":live-caching=200");
+                    media.AddOption(":live-caching=50");
                     media.AddOption(":dshow-fps=30");
                     media.AddOption(":dshow-size=1280x720");
 

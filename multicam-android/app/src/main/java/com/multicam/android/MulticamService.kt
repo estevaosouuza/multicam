@@ -123,6 +123,8 @@ class MulticamService : LifecycleService() {
     @Volatile var userExposureCompensation = 0
     @Volatile var userRotation = 0      // 0, 90, 180, 270 — só afeta TextureView local
     @Volatile var userMirror = false    // só afeta TextureView local
+    @Volatile var userWbMode = 1        // 1=AUTO, 2=INCANDESCENT, 3=FLUORESCENT, 5=DAYLIGHT, 6=CLOUDY
+    @Volatile var userFocusLocked = false  // false=CONTINUOUS_VIDEO, true=OFF (manual)
 
     // ─── Sessão ativa para atualizações em tempo real (zoom, exposição) ──────
     @Volatile private var activeCaptureSession: CameraCaptureSession? = null
@@ -350,6 +352,30 @@ class MulticamService : LifecycleService() {
                     } catch (ex: Exception) {
                         Log.w(TAG, "force_idr failed: ${ex.message}")
                     }
+                }
+
+                "set_bitrate" -> {
+                    val bitrate = jo.optInt("bitrate", 8_000_000)
+                    try {
+                        val bundle = android.os.Bundle()
+                        bundle.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrate)
+                        previewCodec?.setParameters(bundle)
+                        Log.i(TAG, "set_bitrate=$bitrate")
+                    } catch (ex: Exception) {
+                        Log.w(TAG, "set_bitrate failed: ${ex.message}")
+                    }
+                }
+
+                "set_wb" -> {
+                    val mode = jo.optInt("mode", 1)
+                    setWhiteBalance(mode)
+                    Log.i(TAG, "set_wb mode=$mode")
+                }
+
+                "set_focus" -> {
+                    val locked = jo.optBoolean("locked", false)
+                    setFocusLock(locked)
+                    Log.i(TAG, "set_focus locked=$locked")
                 }
 
                 "discover" -> {
@@ -966,6 +992,14 @@ class MulticamService : LifecycleService() {
             try { builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, userExposureCompensation) }
             catch (e: Exception) { Log.w(TAG, "applyExposure: ${e.message}") }
         }
+        try {
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, userWbMode)
+        } catch (e: Exception) { Log.w(TAG, "applyWB: ${e.message}") }
+        try {
+            val afMode = if (userFocusLocked) CaptureRequest.CONTROL_AF_MODE_OFF
+                         else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+            builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
+        } catch (e: Exception) { Log.w(TAG, "applyFocus: ${e.message}") }
     }
 
     fun applyLiveCapture() {
@@ -985,6 +1019,16 @@ class MulticamService : LifecycleService() {
 
     fun setExposureCompensation(steps: Int) {
         userExposureCompensation = steps
+        scope.launch { applyLiveCapture() }
+    }
+
+    fun setWhiteBalance(mode: Int) {
+        userWbMode = mode
+        scope.launch { applyLiveCapture() }
+    }
+
+    fun setFocusLock(locked: Boolean) {
+        userFocusLocked = locked
         scope.launch { applyLiveCapture() }
     }
 

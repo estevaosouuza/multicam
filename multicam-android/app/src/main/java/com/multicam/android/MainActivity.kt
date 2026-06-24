@@ -58,6 +58,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnMirror: MaterialButton
     private lateinit var btnRotation: MaterialButton
     private lateinit var btnResolution: MaterialButton
+    private lateinit var btnWhiteBalance: MaterialButton
+    private lateinit var btnFocus: MaterialButton
 
     private val handler = Handler(Looper.getMainLooper())
     private val statsRunnable = object : Runnable {
@@ -191,6 +193,8 @@ class MainActivity : AppCompatActivity() {
         btnMirror        = findViewById(R.id.btn_mirror)
         btnRotation      = findViewById(R.id.btn_rotation)
         btnResolution    = findViewById(R.id.btn_resolution)
+        btnWhiteBalance  = findViewById(R.id.btn_wb)
+        btnFocus         = findViewById(R.id.btn_focus)
 
         tvDeviceName.text = Build.MODEL ?: "Câmera"
 
@@ -302,6 +306,25 @@ class MainActivity : AppCompatActivity() {
             val (res, fps) = parsePreset(preset)
             multicamService?.setResolutionFps(res, fps)
             tvStatus.text = "Alterando para $preset..."
+        }
+
+        // ── White Balance cycle ──
+        val wbModes = listOf(1 to "BB Auto", 2 to "Incand.", 3 to "Fluo.", 5 to "Dia", 6 to "Nublado")
+        var wbIndex = 0
+        btnWhiteBalance.setOnClickListener {
+            wbIndex = (wbIndex + 1) % wbModes.size
+            val (mode, label) = wbModes[wbIndex]
+            btnWhiteBalance.text = label
+            applyButtonActive(btnWhiteBalance, wbIndex != 0, label)
+            multicamService?.setWhiteBalance(mode)
+        }
+
+        // ── Focus lock toggle ──
+        btnFocus.setOnClickListener {
+            val svc = multicamService ?: return@setOnClickListener
+            val locked = !svc.userFocusLocked
+            svc.setFocusLock(locked)
+            applyButtonActive(btnFocus, locked, if (locked) "AF Lock" else "AF Auto")
         }
     }
 

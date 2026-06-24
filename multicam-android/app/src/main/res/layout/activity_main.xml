@@ -363,6 +363,38 @@
                 app:cornerRadius="8dp"/>
         </LinearLayout>
 
+        <!-- Camera controls: Balanço de Branco · Foco -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="36dp"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_wb"
+                android:layout_width="0dp"
+                android:layout_height="28dp"
+                android:layout_weight="1"
+                android:layout_marginEnd="4dp"
+                android:backgroundTint="#1A2A3A"
+                android:text="BB Auto"
+                android:textColor="#888888"
+                android:textSize="10sp"
+                app:cornerRadius="6dp"/>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_focus"
+                android:layout_width="0dp"
+                android:layout_height="28dp"
+                android:layout_weight="1"
+                android:backgroundTint="#1A2A3A"
+                android:text="AF Auto"
+                android:textColor="#888888"
+                android:textSize="10sp"
+                app:cornerRadius="6dp"/>
+        </LinearLayout>
+
         <!-- Secondary controls: Tela · Espelhar · Rotação · Resolução -->
         <LinearLayout
             android:layout_width="match_parent"

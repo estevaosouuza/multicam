@@ -18,10 +18,16 @@ Plataforma profissional para produção multicâmera usando celulares Android, w
 | Sincronização de relógio | NTP-like sobre UDP | Implementado |
 | Sincronização de vídeo | Buffer por RTT (compensa latência diferente entre câmeras) | Implementado |
 | Preview MJPEG | FFmpeg → HTTP multipart | Implementado |
-| Stream de programa | RTP/H.264 → FFmpeg → OBS | Implementado |
+| Stream de programa (Android) | RTP/H.264 → FFmpeg → OBS porta 7000 | Implementado |
+| Stream de programa (USB/webcam) | dshow → FFmpeg → OBS porta 7000 | Implementado |
+| Saída SRT | FFmpeg separado → SRT porta 7002 | Implementado |
 | Corte suave (OBS) | force_idr ao trocar câmera no ar | Implementado |
 | Tally | UDP unicast | Implementado |
-| Integração OBS | UDP MPEG-TS na porta 7000 | Implementado |
+| Failover automático | Próxima câmera assume se a câmera no ar cair | Implementado |
+| Bitrate adaptativo | Ajusta encoder Android por RSSI Wi-Fi | Implementado |
+| Balanço de branco | Camera2 — AUTO / Incand. / Fluo. / Dia / Nublado | Implementado |
+| Foco manual | Camera2 — AF contínuo / trava de foco | Implementado |
+| Indicador de sinal | Ícone colorido por RSSI no painel desktop | Implementado |
 | Gravação | FFmpeg / MP4 | Implementado |
 | Virtual Camera / OBS WebSocket | — | Planejado v1.0 |
 
@@ -35,8 +41,9 @@ Plataforma profissional para produção multicâmera usando celulares Android, w
 3. Servidor encontra câmeras automaticamente (subnet scan unicast)
 4. Primeira câmera a transmitir vira PROGRAM automaticamente
 5. Preview ao vivo aparece nas tiles do desktop (atualização em tempo real via WebSocket)
-6. OBS recebe o stream de programa na porta UDP 7000
+6. OBS recebe o stream de programa na porta UDP 7000 (ou SRT 7002)
 7. Ao trocar de câmera, force_idr é enviado para reduzir o congelamento no OBS
+8. Se a câmera do programa cair, a próxima câmera disponível assume automaticamente (failover)
 ```
 
 Sem: login · conta · QR Code · cadastro · internet
@@ -55,12 +62,19 @@ Servidor Desktop (Windows)
                 │
                 ├── Relay  :6100+ ── forward local → OBS / VLC
                 ├── MJPEG  :7100+ ── FFmpeg → JPEG frames → HTTP preview
-                └── Program:7000  ── FFmpeg MPEG-TS → OBS (câmera no ar)
+                ├── Program:7000  ── FFmpeg MPEG-TS → OBS (câmera no ar)
+                ├── Live   :7001  ── MPEG-TS → browser /live-stream
+                └── SRT    :7002  ── FFmpeg SRT → OBS (alternativo, se libsrt disponível)
+
+Webcam / PTZ / câmera USB (PC)
+        └── dshow → FFmpeg → UDP 7000 + 7001 (mesmo pipeline do programa Android)
 
 Clientes Android
         ├─ Announce broadcast + resposta unicast a discover (a cada 3s)
         ├─ Preview RTP contínuo (1080p / 30fps / H.264)
         ├─ force_idr ao receber comando (corte suave no OBS)
+        ├─ Balanço de branco e foco via Camera2 (comandável pelo servidor)
+        ├─ Ajuste de bitrate em tempo real via MediaCodec (comando set_bitrate)
         └─ Tally overlay (vermelho=AO VIVO / verde=PREVIEW)
 ```
 
@@ -79,7 +93,7 @@ multicam/
 │       │   ├── MainActivity.kt       # UI + tally overlay
 │       │   └── MulticamService.kt    # Foreground service (câmera + rede)
 │       └── res/
-├── multicam-desktop/         # App desktop WPF (tiles de preview)
+├── multicam-desktop/         # App desktop WPF (tiles de preview + webcam)
 ├── MVP.md                    # Escopo e requisitos do MVP
 ├── SPEC.md                   # Especificação técnica detalhada
 └── README.md                 # Este arquivo
@@ -127,11 +141,13 @@ dotnet publish -c Release
 
 ### Comportamento automático
 
-- **Novo dispositivo conectado:** envia `request_preview` (1080p/30fps) e inicia clock-sync (5 rounds NTP-like)
+- **Novo dispositivo conectado:** envia `request_preview` (1080p/30fps/8Mbps) e inicia clock-sync (5 rounds NTP-like)
 - **Auto-program:** se nenhuma câmera está no ar, o primeiro dispositivo a transmitir (`camera_streaming` ou `streaming`) vira PROGRAM automaticamente
 - **Subnet scan:** a cada 30s o servidor varre toda a sub-rede (ex: 192.168.1.1-254) com mensagens `discover` unicast, contornando roteadores que bloqueiam broadcasts WiFi entre clientes
 - **Sync buffer:** após o clock-sync, calcula um `hold_ms` por câmera baseado no RTT para que os frames cheguem ao relay com o mesmo timestamp relativo, compensando latências diferentes entre dispositivos
 - **force_idr ao vivo:** quando uma câmera entra em PROGRAM (via tally, botão do app ou auto-program), o servidor envia `force_idr` imediatamente para que o OBS receba um keyframe sem esperar o próximo intervalo de IDR
+- **Failover automático:** se a câmera de PROGRAM para de responder (30s sem heartbeat), o servidor promove automaticamente a próxima câmera disponível e envia `force_idr` para garantir decodificação limpa
+- **Bitrate adaptativo:** a cada 5s o servidor verifica o RSSI de cada câmera Android em stream e envia `set_bitrate` — 8 Mbps (≥ −65 dBm) · 4 Mbps (−65 a −75 dBm) · 2 Mbps (< −75 dBm)
 - **MJPEG tiles:** FFmpeg extrai frames a 5fps de cada câmera e serve via HTTP multipart para o app desktop
 - **SPS/PPS sniff:** o relay inspeciona cada pacote RTP para capturar os parâmetros H.264 (SPS/PPS, STAP-A, AVCC) e os injeta no SDP antes de iniciar o FFmpeg
 - **Stream travado:** se um dispositivo para de enviar pacotes por 15s mas mantém status de streaming, o servidor envia `stop_preview` + `request_preview` automaticamente
@@ -140,11 +156,17 @@ dotnet publish -c Release
 
 ### OBS — receber stream de programa
 
-Adicionar uma **Media Source** no OBS apontando para:
+**UDP (padrão):** adicionar uma **Media Source** no OBS:
 ```
 udp://@127.0.0.1:7000
 ```
-Quando uma câmera entra em PROGRAM, o servidor inicia um FFmpeg que relaya o stream para essa porta.
+
+**SRT (alternativo, menor latência):** se o FFmpeg tiver `libsrt`, o servidor sobe automaticamente um segundo processo que relaya para:
+```
+srt://127.0.0.1:7002
+```
+
+Quando uma câmera ou webcam entra em PROGRAM, o servidor (ou o app desktop) inicia o FFmpeg que relaya o stream para essas portas.
 
 ---
 
@@ -171,6 +193,20 @@ cd multicam-android
 3. O servidor detecta, envia `request_preview` → app inicia stream H.264 contínuo (1080p/30fps)
 4. Quando operador coloca a câmera no programa → servidor envia `tally=program` → app exibe tela **vermelha (● AO VIVO)**
 5. Tally visual: **vermelho** = AO VIVO · **verde** = PREVIEW · **sem cor** = inativo
+
+### Controles disponíveis no app
+
+| Controle | Descrição |
+|---|---|
+| Zoom | Slider — digital zoom via Camera2 |
+| Exposição (EV) | Botões +/− — compensação de exposição |
+| Balanço de branco | Botão ciclando AUTO → Incand. → Fluo. → Dia → Nublado |
+| Foco | Botão alternando AF Contínuo ↔ AF Travado |
+| Espelhar | Espelhamento horizontal do frame |
+| Rotação | 0° · 90° · 180° · 270° |
+| Resolução/FPS | 1080p/30 · 720p/30 · 480p/30 · 1080p/60 |
+| IR AO VIVO | Solicita ao servidor tornar esta câmera o PROGRAM |
+| Tela acesa | Mantém o display ligado durante o stream |
 
 ### Permissões necessárias
 
@@ -213,6 +249,12 @@ cd multicam-android
   "t1": 1687340000200,
   "t2": 1687340000201
 }
+
+// Solicitar ir ao vivo (botão "IR AO VIVO" no app)
+{ "type": "request_program", "device_id": "uuid" }
+
+// Sair do ar
+{ "type": "release_program", "device_id": "uuid" }
 ```
 
 ### Mensagens do servidor → cliente
@@ -238,19 +280,15 @@ cd multicam-android
 
 // Descoberta unicast (enviado pelo subnet scan para contornar bloqueio de broadcast)
 { "type": "discover", "server_ip": "192.168.1.2" }
-```
 
-### Mensagens do cliente → servidor (adicionais)
+// Ajuste de bitrate (enviado automaticamente com base no RSSI)
+{ "type": "set_bitrate", "bitrate": 4000000 }
 
-```jsonc
-// Resposta ao discover — announce unicast direto ao servidor
-{ "type": "announce", ... }   // mesmo formato do announce periódico
+// Balanço de branco (1=AUTO 2=Incand. 3=Fluo. 5=Dia 6=Nublado)
+{ "type": "set_wb", "mode": 5 }
 
-// Solicitar ir ao vivo (botão "IR AO VIVO" no app)
-{ "type": "request_program", "device_id": "uuid" }
-
-// Sair do ar
-{ "type": "release_program", "device_id": "uuid" }
+// Trava de foco (true=AF travado, false=AF contínuo)
+{ "type": "set_focus", "locked": true }
 ```
 
 ---
@@ -265,6 +303,7 @@ cd multicam-android
 | 6100+ | UDP | Relay local por câmera (para OBS/VLC direto) |
 | 7000 | UDP | Stream MPEG-TS do programa → OBS |
 | 7001 | UDP | Stream MPEG-TS live preview → browser |
+| 7002 | UDP/SRT | Saída SRT alternativa → OBS (se libsrt disponível) |
 | 7100+ | UDP | Relay MJPEG interno (FFmpeg por câmera) |
 
 ---
@@ -302,6 +341,7 @@ Servidor                  Cliente
 - [x] MJPEG tiles — preview ao vivo no desktop (5fps)
 - [x] Program MPEG-TS — stream do programa para OBS (porta 7000)
 - [x] Auto-program — primeira câmera a conectar vira PROGRAM
+- [x] Failover automático — próxima câmera assume se o programa cair
 - [x] Detecção de stream travado + restart automático
 - [x] SPS/PPS sniff (STAP-A, AVCC, Annex B) para compatibilidade com encoders Samsung
 - [x] Gravação por câmera (FFmpeg/MP4)
@@ -311,6 +351,11 @@ Servidor                  Cliente
 - [x] Sincronização de vídeo entre câmeras (sync buffer por RTT)
 - [x] Corte suave no OBS (force_idr imediato ao trocar câmera)
 - [x] Zoom, exposição, rotação, espelho, resolução e FPS via app
+- [x] Balanço de branco e foco manual via app (Camera2)
+- [x] Bitrate adaptativo por RSSI Wi-Fi (8 / 4 / 2 Mbps)
+- [x] Saída SRT (porta 7002) para OBS com menor latência
+- [x] Câmeras USB/webcam/PTZ ao vivo pelo app desktop (baixa latência)
+- [x] Indicador de qualidade de sinal Wi-Fi no painel de câmeras
 - [ ] UI de switcher (CUT/AUTO entre câmeras)
 - [ ] OBS WebSocket control
 - [ ] Virtual Camera (saída composta como câmera virtual no Windows)
@@ -350,15 +395,16 @@ Servidor                  Cliente
 | Camada | Tecnologia |
 |---|---|
 | Servidor — linguagem | C# / .NET 9 |
-| Servidor — vídeo | FFmpeg (MJPEG, MPEG-TS, gravação) |
+| Servidor — vídeo | FFmpeg (MJPEG, MPEG-TS, SRT, gravação) |
 | Servidor — DB | SQLite (Microsoft.Data.Sqlite) |
 | Desktop — UI | WPF / .NET 9 |
+| Desktop — webcam | LibVLCSharp + FFmpeg dshow |
 | Android — linguagem | Kotlin |
 | Android — câmera | Camera2 API |
 | Android — encoder | MediaCodec (hardware H.264) |
 | Android — lifecycle | Foreground Service |
 | Protocolo de vídeo | RTP/H.264 (RFC 6184, FU-A, STAP-A) |
-| Descoberta | UDP Broadcast |
+| Descoberta | UDP Broadcast + Unicast Subnet Scan |
 | Controle | WebSocket + UDP / JSON |
 
 ---

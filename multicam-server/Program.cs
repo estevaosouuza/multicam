@@ -14,6 +14,8 @@ const int DiscoveryPort    = 54321;
 const int PreviewBasePort  = 5100;
 const int ProgramPort      = 7000;  // porta única que o OBS assiste — muda conforme o CUT
 const int LivePreviewPort  = 7001;  // browser /live-stream — separado do OBS para evitar conflito de socket
+const int SrtPort          = 7002;  // SRT output alternativo para OBS (se FFmpeg tiver suporte SRT)
+const int SrtFeedPort      = 7004;  // Porta interna UDP → SRT forwarder (evita conflito com OBS na 7000)
 
 var udp = new UdpClient(DiscoveryPort) { EnableBroadcast = true };
 var devices = new ConcurrentDictionary<string, DeviceInfo>();
@@ -26,6 +28,7 @@ var wsClientLock = new object();
 var nextPreviewPort = PreviewBasePort;
 var previewPortLock = new object();
 Process? programMpegtsProc = null;
+Process? srtForwarderProc = null;
 int programMpegtsRelayPort = 0;
 int programMpegtsLoopVersion = 0;
 bool syncEnabled = true;
@@ -60,6 +63,22 @@ catch { }
 // ─── Resolve FFmpeg path (reads registry PATH — works even if process PATH is stale) ──
 var ffmpegExe = FindFfmpegExe();
 Console.WriteLine($"FFmpeg: {ffmpegExe}");
+
+// Verifica suporte SRT no FFmpeg instalado
+var srtAvailable = false;
+try
+{
+    var srtCheck = Process.Start(new ProcessStartInfo(ffmpegExe, "-protocols -hide_banner")
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true });
+    if (srtCheck != null)
+    {
+        srtCheck.WaitForExit(3000);
+        var protos = srtCheck.StandardOutput.ReadToEnd() + srtCheck.StandardError.ReadToEnd();
+        srtAvailable = protos.Contains("srt");
+        Console.WriteLine($"SRT output: {(srtAvailable ? "disponível (porta {SrtPort})" : "não disponível — instale FFmpeg com libsrt")}");
+    }
+}
+catch { }
 
 void InitializeDatabase(string dbPath)
 {
@@ -367,6 +386,23 @@ _ = Task.Run(async () =>
                                             }
                                             catch { }
                                         }
+                                        // Cache IDR frame para injeção imediata ao trocar câmera (elimina freeze)
+                                        if (nalType == 5) // single NAL IDR
+                                        {
+                                            capturedDevice.CachedIdrPackets = new List<byte[]> { r.Buffer.ToArray() };
+                                        }
+                                        else if (nalType == 28 && r.Buffer.Length > 13) // FU-A fragmentado
+                                        {
+                                            var fuHdr = r.Buffer[13];
+                                            if ((fuHdr & 0x1F) == 5) // inner NAL type = IDR
+                                            {
+                                                if ((fuHdr & 0x80) != 0) // start bit
+                                                    capturedDevice.IdrAccumulator = new List<byte[]>();
+                                                capturedDevice.IdrAccumulator.Add(r.Buffer.ToArray());
+                                                if ((fuHdr & 0x40) != 0 && capturedDevice.IdrAccumulator.Count > 0) // end bit
+                                                    capturedDevice.CachedIdrPackets = new List<byte[]>(capturedDevice.IdrAccumulator);
+                                            }
+                                        }
                                     }
                                     var buf = r.Buffer.ToArray();
                                     var holdMs = syncEnabled ? capturedDevice.SyncHoldMs : 0;
@@ -418,6 +454,7 @@ _ = Task.Run(async () =>
                     {
                         device.TallyState = "program";
                         await SendUdp(device.EndPoint, new { type = "tally", state = "program" });
+                        await SendUdp(device.EndPoint, new { type = "force_idr" });
                         ManageProgramMpegts();
                         await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "tally_update", device_id = device.Id, state = "program" }));
                         Console.WriteLine($"  [auto-program] {device.Name} (from announce, already streaming)");
@@ -635,6 +672,23 @@ _ = Task.Run(async () =>
             });
         }
 
+        // Bitrate adaptativo: ajusta encoder conforme qualidade do sinal WiFi
+        foreach (var kv in devices)
+        {
+            var dev = kv.Value;
+            if (!dev.PreviewActive || dev.EndPoint == null) continue;
+            if (dev.PreviewStatus is not ("streaming" or "camera_streaming")) continue;
+            int targetBitrate = dev.WifiRssi >= -65 ? 8_000_000 :
+                                dev.WifiRssi >= -75 ? 4_000_000 :
+                                dev.WifiRssi < -75 && dev.WifiRssi != 0 ? 2_000_000 : 8_000_000;
+            if (targetBitrate != dev.CurrentBitrate)
+            {
+                dev.CurrentBitrate = targetBitrate;
+                await SendUdp(dev.EndPoint, new { type = "set_bitrate", bitrate = targetBitrate });
+                Console.WriteLine($"[bitrate] {dev.Name}: RSSI={dev.WifiRssi}dBm → {targetBitrate / 1_000_000}Mbps");
+            }
+        }
+
         foreach (var kv in devices)
         {
             if (now - kv.Value.LastSeen > 30_000)
@@ -648,6 +702,19 @@ _ = Task.Run(async () =>
                     removed.MjpegFfmpegProc = null;
                     Console.WriteLine($"[timeout] {removed.Name} ({removed.Id}) removed — no heartbeat for 30s");
                     LogEvent(removed.Id, "disconnect", "timeout");
+                    if (removed.TallyState == "program")
+                    {
+                        var next = devices.Values.FirstOrDefault(d =>
+                            d.PreviewStatus is "streaming" or "camera_streaming" && d.PreviewActive);
+                        if (next != null)
+                        {
+                            next.TallyState = "program";
+                            await SendUdp(next.EndPoint!, new { type = "tally", state = "program" });
+                            await SendUdp(next.EndPoint!, new { type = "force_idr" });
+                            Console.WriteLine($"[failover] {removed.Name} caiu → {next.Name} assumiu o programa");
+                            await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "tally_update", device_id = next.Id, state = "program" }));
+                        }
+                    }
                     ManageProgramMpegts();
                     await BroadcastToWsClients(JsonSerializer.Serialize(new { type = "device_removed", device_id = removed.Id }));
                 }
@@ -1056,8 +1123,12 @@ function refresh(){
     var ids=devs.map(function(d){return d.id;});
     devs.forEach(function(d){
       var b=document.createElement('button');
+      var rssi=d.wifiRssi||0;
+      var sig=rssi===0?'—':rssi>-65?'●':rssi>-75?'◑':'○';
+      var sigColor=rssi===0?'#666':rssi>-65?'#4caf50':rssi>-75?'#ff9800':'#f44336';
       b.className='cbtn'+(d.tallyState==='program'?' live':'');
-      b.textContent=(d.tallyState==='program'?'🔴 ':'📷 ')+d.name;
+      b.innerHTML=(d.tallyState==='program'?'🔴 ':'📷 ')+d.name+' <span style=""color:'+sigColor+';font-size:9px"">'+sig+'</span>';
+      b.title='Bateria: '+(d.battery||0)+'% | RSSI: '+(rssi?rssi+' dBm':'—');
       b.onclick=function(){cut(d.id,ids);};
       bar.appendChild(b);
     });
@@ -1394,6 +1465,8 @@ void ManageProgramMpegts()
             {
                 try { programMpegtsProc.Kill(true); } catch { }
                 programMpegtsProc = null;
+                try { srtForwarderProc?.Kill(true); } catch { }
+                srtForwarderProc = null;
                 programMpegtsRelayPort = 0;
                 Console.WriteLine("[program-mpegts] stopped — no program device");
             }
@@ -1405,8 +1478,10 @@ void ManageProgramMpegts()
 
         if (programMpegtsProc != null)
         {
-            try { programMpegtsProc.Kill(true); } catch { } // non-blocking — port released after a few ms
+            try { programMpegtsProc.Kill(true); } catch { }
             programMpegtsProc = null;
+            try { srtForwarderProc?.Kill(true); } catch { }
+            srtForwarderProc = null;
         }
 
         programMpegtsRelayPort = pgmDevice.RelayPort;
@@ -1420,7 +1495,7 @@ void ManageProgramMpegts()
             var captured = pgmDevice;
             while (captured.TallyState == "program" && captured.PreviewActive && programMpegtsLoopVersion == myLoopVersion)
             {
-                // Brief pause so OS releases the UDP relay port from the previous FFmpeg process
+                // Pausa para OS liberar a porta UDP do FFmpeg anterior
                 await Task.Delay(300);
                 if (programMpegtsLoopVersion != myLoopVersion) break;
 
@@ -1446,12 +1521,17 @@ void ManageProgramMpegts()
                     spropLine);
 
                 // Dois outputs independentes (sem tee — tee muxer tem bug com [] no Windows)
+                // SRT forwarder lê de uma porta interna (7004) para não conflitar com o OBS na 7000
+                var srtFeedArg = srtAvailable
+                    ? $" -map 0:v -c:v copy -f mpegts \"udp://127.0.0.1:{SrtFeedPort}?pkt_size=1316\""
+                    : "";
                 var args = $"-y -protocol_whitelist file,udp,rtp " +
                            $"-fflags +nobuffer -flags low_delay " +
                            $"-analyzeduration 10000000 -probesize 2000000 " +
                            $"-i \"{sdpPath}\" " +
                            $"-map 0:v -c:v copy -f mpegts \"udp://127.0.0.1:{ProgramPort}?pkt_size=1316\" " +
-                           $"-map 0:v -c:v copy -f mpegts \"udp://127.0.0.1:{LivePreviewPort}?pkt_size=1316\"";
+                           $"-map 0:v -c:v copy -f mpegts \"udp://127.0.0.1:{LivePreviewPort}?pkt_size=1316\"" +
+                           srtFeedArg;
 
                 Process? proc = null;
                 try { proc = Process.Start(new ProcessStartInfo(ffmpegExe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true }); }
@@ -1461,6 +1541,32 @@ void ManageProgramMpegts()
 
                 programMpegtsProc = proc;
                 Console.WriteLine($"[program-mpegts] started {captured.Name} relay:{captured.RelayPort} → OBS:{ProgramPort} live:{LivePreviewPort}");
+
+                // SRT forwarder separado: lê UDP 7000 e repassa para SRT 7002 (sem conflito de whitelist)
+                if (srtAvailable)
+                {
+                    try
+                    {
+                        try { srtForwarderProc?.Kill(true); } catch { }
+                        // Lê da porta interna 7004 (não conflita com OBS que escuta 7000)
+                        var srtArgs = $"-y -fflags +nobuffer -flags low_delay " +
+                                      $"-i \"udp://@127.0.0.1:{SrtFeedPort}\" " +
+                                      $"-map 0 -c copy -f mpegts " +
+                                      $"\"srt://0.0.0.0:{SrtPort}?mode=listener&latency=200000\"";
+                        srtForwarderProc = Process.Start(new ProcessStartInfo(ffmpegExe, srtArgs)
+                            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true });
+                        if (srtForwarderProc != null)
+                        {
+                            Console.WriteLine($"[srt-fwd] started → srt://0.0.0.0:{SrtPort}");
+                            _ = Task.Run(async () =>
+                            {
+                                try { while (await srtForwarderProc.StandardError.ReadLineAsync() is string l) { /* discard */ } }
+                                catch { }
+                            });
+                        }
+                    }
+                    catch (Exception ex) { Console.WriteLine($"[srt-fwd] start failed: {ex.Message}"); }
+                }
 
                 // Ask Android for a fresh IDR immediately — FFmpeg is already probing, IDR should arrive before analyzeduration expires
                 if (captured.PreviewActive && captured.EndPoint != null)
@@ -1812,6 +1918,11 @@ class DeviceInfo
     // H264 parameter sets cached from RTP relay — injected into SDP so FFmpeg probes successfully
     public byte[]? CachedSps { get; set; }
     public byte[]? CachedPps { get; set; }
+    // IDR frame cache — injetado no relay ao trocar câmera para eliminar freeze
+    public List<byte[]> CachedIdrPackets { get; set; } = new();
+    public List<byte[]> IdrAccumulator { get; set; } = new();
+    // Bitrate adaptativo
+    public int CurrentBitrate { get; set; } = 8_000_000;
     // MJPEG relay (per-device FFmpeg → JPEG frames → HTTP multipart)
     public Process? MjpegFfmpegProc { get; set; }
     public int MjpegLoopVersion { get; set; }
