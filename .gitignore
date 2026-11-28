@@ -19,3 +19,6 @@ multicam-desktop/obj/
 # OS
 .DS_Store
 Thumbs.db
+
+# Claude Code local settings (machine-specific, never commit)
+.claude/settings.local.json
